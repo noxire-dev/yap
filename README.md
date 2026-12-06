@@ -136,7 +136,8 @@ a newer release from another copy, and never while a ticket or a spawn is runnin
 - Notes: `yap note <text>` pins a note on the repo's board (a decision, a warning, a handoff), `yap notes`
   reads it, `yap note -d <id>` takes one down, and `yap note --replaces <id> <text>` posts the decision that
   settles an older note and takes it down in one step. Notes outlive the session and the daemon: every session that
-  starts in the repo, worktrees included, reads the latest ten, and live ones hear of a new note at once. A
+  starts in the repo, worktrees included, reads the latest ten from the last week (older ones stay in `yap notes`,
+  counted in one line), and live ones hear of a new note at once. A
   note over a day old is marked "may be stale", and sessions are told to check it before acting on it.
 - Who is live, what each edited and undelivered messages survive a daemon restart.
 - `yap sessions` lists them.

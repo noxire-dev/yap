@@ -18,7 +18,8 @@ Status: version 1. Everything here runs today.
 - A session's **name** comes from the first file it edits inside its tree (`src/auth.ts` gives `auth`, a generic
   `src/api/index.ts` gives `api-index`), made unique in the repo with `-2`, `-3`. Before that it goes by the
   first 8 characters of its id. Never from a prompt: prompts are the user's words, and peers would read them.
-- The **board** is a repo's notes: decisions, warnings, handoffs. Notes outlive sessions. A note over a day old is
+- The **board** is a repo's notes: decisions, warnings, handoffs. Notes outlive sessions. `join` context carries the ten
+  newest from the last week, and says how many older ones it left out. A note over a day old is
   stale.
 - A **claim** is a session saying it is about to work under a file or directory. It only warns: peers in any
   worktree of the repo hear of it before they edit there (`will-edit`), or right after a shell command of theirs

@@ -24,6 +24,8 @@ const RESEND = 10_000
 const TRIES = 3
 /** Notes shown to a session; the rest stay on the board for `yap notes`. */
 const BOARD = 10
+/** A note older than this stays on the board but out of a new session's context. */
+const OLD = 7 * 24 * 60 * 60_000
 /** A note this old is marked as maybe no longer true. */
 export const STALE = 24 * 60 * 60_000
 /** File names that say nothing on their own; a session named from one takes its directory too. */
@@ -568,7 +570,7 @@ export class Sessions {
 
   /** How to use yap, and who this session is: told once, at join. */
   private you(s: Session) {
-    return `You are session @${this.tag(s)}. Message the others with \`yap say '@<session>' <text>\` or \`yap say <text>\` for all of them. Before a task that touches more than two files in one directory, claim it with \`yap claim <path> <why>\`, so the others are warned before they edit there, and \`yap release <id>\` when you are done. Leave something on the board for later sessions (a decision, a warning, a handoff) with \`yap note <text>\`, and take a note down with \`yap note -d <id>\` once it no longer holds. Say what you are working on with \`yap doing <text>\` when you start a task, and again when it changes. When you produce something another session could use (an analysis, a decision, a research file), pin it on the board with where it is, not only in your reply.`
+    return `You are session @${this.tag(s)}. Message the others with \`yap say '@<session>' <text>\` or \`yap say <text>\` for all of them. Pin what a later session will need (a decision, results, where things stand) with \`yap note <text>\`, and take a note down with \`yap note -d <id>\` once it no longer holds. Working under a directory peers are also in: \`yap claim <path> <why>\` warns them off, \`yap release <id>\` when done.`
   }
 
   /** Live claims by its peers, in any worktree of the repo. */
@@ -586,11 +588,14 @@ export class Sessions {
   private overview(s: Session) {
     const spawned = this.spawned.has(s.id)
     const lines = spawned ? [] : [...this.others(s).map(o => this.line(o, s)), ...this.crew(s)]
-    const notes = spawned ? [] : this.store.notes(s.repo).slice(0, BOARD)
+    const all = spawned ? [] : this.store.notes(s.repo)
+    const notes = all.filter(n => this.now() - n.ts <= OLD).slice(0, BOARD)
+    const old = all.filter(n => this.now() - n.ts > OLD).length
     const stale = notes.some(n => this.now() - n.ts > STALE)
     const claims = spawned ? [] : this.peerClaims(s).map(x => x.line)
     const board = notes.map(n => `- #${n.id} ${ago(n.ts, this.now())}${this.now() - n.ts > STALE ? ', may be stale' : ''}, ${n.author}: ${n.text.slice(0, 300)}`)
     if (stale) board.push(`Notes marked "may be stale" are over a day old. If you can tell one no longer holds, take it down; if you can't, don't act on it without checking.`)
+    if (old) board.push(`${old} note${old > 1 ? 's' : ''} over a week old ${old > 1 ? 'are' : 'is'} not shown: \`yap notes\`.`)
     this.know(s)
     if (!spawned && !lines.length && !board.length) return ''
     return [

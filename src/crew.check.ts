@@ -1206,6 +1206,10 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   // Four days on, it is marked as maybe no longer true.
   const later = new Sessions(ws, store, () => 1_000_000 + 4 * 24 * 60 * 60_000)
   assert.match(ctx(await later.hook('start', { session_id: 'dddd4444', cwd: '/repo' })), /#1 4d ago, may be stale[\s\S]*over a day old/)
+  // Past a week it stays on the board but out of a new session's context: one line says it is there.
+  const old = ctx(await new Sessions(ws, store, () => 1_000_000 + 8 * 24 * 60 * 60_000).hook('start', { session_id: 'eeee5555', cwd: '/repo' }))
+  assert.doesNotMatch(old, /I own src\/auth/)
+  assert.match(old, /1 note over a week old is not shown: `yap notes`/)
   await reg.unnote('/repo', n.id)
   assert.deepEqual(await reg.notes('/repo'), [])
 }
