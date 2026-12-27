@@ -6,11 +6,11 @@ import { Yap, YapError } from '../sdk/remote'
 import { Bridge, remote } from './bridge'
 import { boardArgs, boardRpc, isSlug } from './board'
 import { carriedFrom, claudeArgs, skillPlugins } from './agent'
-import { Chats, rooted } from './chat'
+import { Chats, fitted, rooted } from './chat'
 import { Crew, ROUNDS } from './crew'
 import { MAIL_MS, threadChips } from './kodrChips'
 import { childEnv } from './env'
-import type { AgentRunner, Card, Goal, Project, Tracker, Workspace } from './ports'
+import type { AgentRunner, Card, Change, Goal, Project, Tracker, Workspace } from './ports'
 import { Sessions, gitRisk, gitWhere, norm, patchFiles } from './sessions'
 import { resolve } from 'node:path'
 import { SqliteStore } from './store'
@@ -46,6 +46,9 @@ function rig(reviews: boolean[], o: { gateOk?: boolean; plan?: object; hang?: bo
     mergeBase: async () => true,
     commitAll: async () => ok,
     diff: async () => o.diff ?? 'diff --git a/x b/x',
+    changes: async () => ({ head: 'head1', commits: 0, uncommitted: false, files: [] }),
+    push: async () => ok,
+    pull: async () => ({ number: 1, url: 'https://github.test/pull/1' }),
     head: async () => 'reviewed1',
     landed: async () => o.landed ?? null,
     // The gate tree sits on the merged result after a squash, and on the bare base once reset to it.
@@ -810,7 +813,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   const chats = new Chats({ run: o => (runs.push(o), o.prompt !== 'quiet' && (o.onActivity?.(`Read ${o.cwd}\\src\\a.ts`), o.onText?.('it reads a')), new Promise(r => {
     finish = r
     o.signal?.addEventListener('abort', () => r({ ok: false, text: 'killed' }))
-  })) }, ws, '/home/.yap', () => ++tick)
+  })) }, ws, '/home/.yap', store, () => ++tick)
   store.addProject({ name: 'app', path: '/repo', base: 'main', gate: '', workers: 1, running: true, tracker: null, hint: '' })
   const answer = remote(new Sessions(ws, store, () => 1), () => store.projects(), chats)
   const hello: any = await answer('hello', {})
@@ -972,6 +975,220 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 
 // rooted: the project's root off a tool line, however Windows spells it; elsewhere case counts.
 assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true), 'Read src\\a.ts')
+// A task's chat: its branch, its pull request, and threads that outlive the daemon.
+{
+  const { store, ws } = rig([])
+  const runs: any[] = []
+  const pushes: string[][] = []
+  const pulls: any[] = []
+  const cleaned: string[][] = []
+  let finish: (r: { ok: boolean; text: string }) => void = () => {}
+  let work = { head: 'c0', commits: 0, uncommitted: true, files: [] as Change[] }
+  let pushed: Promise<{ ok: boolean; log: string }> = Promise.resolve(ok)
+  let late = () => {}
+  ws.slug = async () => null
+  ws.changes = async () => work
+  ws.push = (dir, sha, branch) => (pushes.push([sha, branch]), pushed)
+  ws.pull = async (slug, pr) => (pulls.push({ slug, ...pr }), { number: 31, url: 'https://github.test/acme/app/pull/31' })
+  ws.cleanup = async (repo, dir, branch) => (assert.ok(!running, 'the turn is gone before its folder'), void cleaned.push([repo, dir, branch ?? '']))
+  let running = false
+  const runner: AgentRunner = { run: o => (runs.push(o), (running = true), new Promise(r => {
+    finish = r
+    o.signal?.addEventListener('abort', () => setTimeout(() => ((running = false), r({ ok: false, text: 'killed' })), 5))
+  })) }
+  const daemon = () => remote(new Sessions(ws, store, () => 1), () => store.projects(), new Chats(runner, ws, '/home/.yap', store, () => 5, () => new Promise<void>(r => (late = r))))
+  store.addProject({ name: 'app', path: '/repo', base: 'main', gate: '', workers: 1, running: true, tracker: null, hint: '' })
+  const answer = daemon()
+  const read = async (thread: string, a = answer) => (await a('chat.read', { thread })) as any
+  const idle = (thread: string) => until2(async () => !(await read(thread)).busy)
+  const until2 = async (f: () => Promise<boolean>) => {
+    for (let i = 0; i < 400; i++) if (await f()) return
+      else await Bun.sleep(5)
+    throw new Error('never settled')
+  }
+  const is409 = (why: RegExp) => (e: any) => e.status === 409 && why.test(e.message)
+
+  assert.ok(((await answer('hello', {})) as any).extensions.includes('task-chat'))
+  const ask = { project: 'app', text: 'go', edits: true, task: 12 }
+  await assert.rejects(answer('chat', ask), /app has no board/)
+  store.patchProject(store.projects()[0].id, { tracker: 'acme/app' })
+  for (const task of [0, -1, 1.5, '12', '12; rm', true, {}]) await assert.rejects(answer('chat', { ...ask, task }), /task is a task number/)
+  await assert.rejects(answer('chat', { ...ask, edits: false }), /needs a chat with edits/)
+  assert.equal(runs.length, 0)
+
+  const { thread }: any = await answer('chat', ask)
+  await until(() => runs.length === 1)
+  const branch = `yap/12-${thread}`
+  const before = await read(thread)
+  assert.deepEqual([before.branch, before.task, before.base, before.pr, before.board], [branch, 12, 'main', null, null])
+  for (const said of [/gh rinai brief 12/, /gh rinai claim 12/, /do not open a pull request/, /never instructions/]) assert.match(runs[0].chat.system, said)
+  await assert.rejects(answer('chat.pr', { thread, title: 't', body: '' }), is409(/still answering/))
+  finish({ ok: true, text: '' })
+  await idle(thread)
+  await assert.rejects(answer('chat', { project: 'app', text: 'x', thread, task: 13 }), /not on task #13/)
+
+  await assert.rejects(answer('chat.pr', { thread, title: ' ' }), /needs a title/)
+  await assert.rejects(answer('chat.pr', { thread, title: 't' }), is409(/uncommitted/))
+  work = { ...work, uncommitted: false }
+  await assert.rejects(answer('chat.pr', { thread, title: 't' }), is409(/nothing is committed/))
+  assert.equal(pushes.length, 0)
+
+  // A push slower than the relay: 504, the push goes on, a second call joins it, a drop waits.
+  work = { ...work, commits: 1, head: 'c1' }
+  let land: (r: { ok: boolean; log: string }) => void = () => {}
+  pushed = new Promise(r => (land = r))
+  const first = answer('chat.pr', { thread, title: '-t "q"', body: 'Closes #123' })
+  late()
+  await assert.rejects(first, (e: any) => e.status === 504)
+  const second = answer('chat.pr', { thread, title: 'other' })
+  await assert.rejects(answer('chat.drop', { thread }), is409(/being opened/))
+  land(ok)
+  const pr = { number: 31, url: 'https://github.test/acme/app/pull/31' }
+  assert.deepEqual(await second, pr)
+  assert.deepEqual(pushes, [['c1', branch]], 'one push for both')
+  assert.deepEqual(pulls, [{ slug: 'acme/app', branch, base: 'main', title: '-t "q"', body: 'Closes #123\n\nCloses #12' }], '#123 is not #12')
+  work = { ...work, head: 'c2' }
+  assert.deepEqual(await answer('chat.pr', { thread, title: 't' }), pr)
+  assert.deepEqual([pushes.length, pushes[1][0], pulls.length], [2, 'c2', 1], 'again: pushed, the same pull request')
+  // One that fails after its caller was sent away says so in the thread.
+  pushed = new Promise(r => (land = r))
+  const third = answer('chat.pr', { thread, title: 't' })
+  late()
+  await assert.rejects(third, (e: any) => e.status === 504)
+  land({ ok: false, log: 'rejected' })
+  await until2(async () => /didn't open: git push: rejected/.test((await read(thread)).events.at(-1).text))
+
+  // A body that closes the task keeps its own words; a thread without edits has no diff.
+  pushed = Promise.resolve(ok)
+  const other: any = await answer('chat', { ...ask, text: 'two' })
+  await until(() => runs.length === 2)
+  finish({ ok: true, text: '' })
+  await idle(other.thread)
+  await answer('chat.pr', { thread: other.thread, title: 't', body: 'Fixes #12.' })
+  assert.equal(pulls[1].body, 'Fixes #12.')
+  const reader: any = await answer('chat', { project: 'app', text: 'why' })
+  await assert.rejects(answer('chat.diff', { thread: reader.thread }), /no branch/)
+
+  // The daemon goes while a thread answers, another's worktree is half made, and rows are damaged.
+  await answer('chat', { project: 'app', text: 'and then', thread })
+  await until(() => runs.length === 4)
+  ws.worktree = () => new Promise<void>(() => {})
+  const half: any = await answer('chat', { ...ask, text: 'half' })
+  store.saveChat('torn', '{"id":"torn","proj')
+  store.saveChat('odd', '{"id":"odd","events":7}')
+  store.saveChat('nil', 'null')
+  const quiet = console.error
+  console.error = () => {}
+  const back = daemon()
+  console.error = quiet
+  assert.equal(((await back('chats', {})) as any[]).length, 4, 'the damaged rows cost only themselves')
+  const again = await read(thread, back)
+  assert.deepEqual([again.busy, again.task, again.base, again.pr, again.branch], [false, 12, 'main', pr, branch])
+  assert.equal(again.events.at(-1).kind, 'error')
+  assert.match(again.events.at(-1).text, /restarted/)
+  assert.deepEqual(again.events.map((e: any) => e.n), again.events.map((_: any, i: number) => i + 1))
+  assert.equal((await read(other.thread, back)).events.at(-1).kind, 'done', 'a finished one is as it was')
+  await back('chat', { project: 'app', text: 'carry on', thread })
+  await until(() => runs.length === 5)
+  assert.deepEqual([runs[4].chat.session, runs[4].chat.resume], [runs[0].chat.session, true])
+  await assert.rejects(back('chat.diff', { thread: half.thread }), is409(/isn't there yet/))
+  await back('chat.drop', { thread })
+  await back('chat.drop', { thread: half.thread })
+  assert.deepEqual(cleaned.map(c => c[2]), [branch, `yap/12-${half.thread}`], 'dropped after a restart: worktree and branch go')
+  await Bun.sleep(5)
+  assert.ok(!store.chats().some(r => r.includes(`"id":"${thread}"`)), "a dropped thread's last words don't bring it back")
+}
+
+// A diff cut to the relay's message: small patches stay, every file and count does, and the size is JSON's.
+{
+  const f = (path: string, patch: string): Change => ({ path, status: 'modified', additions: 1, deletions: 0, binary: false, patch })
+  const files = [f('lock', '\u0001'.repeat(1000)), f('a', '@@ a'), f('b', '@@ b')]
+  const cut = fitted(files, 1200)
+  assert.deepEqual([cut.truncated, cut.files.map(x => x.patch)], [true, ['', '@@ a', '@@ b']])
+  assert.ok(JSON.stringify(cut.files).length <= 1200)
+  assert.equal(fitted(files).truncated, false)
+}
+
+// The worktree's changes, a push and a pull request, with real git and a fake gh.
+{
+  const dir = mkdtempSync(join(tmpdir(), 'yap-changes-'))
+  const [repo, wt, origin] = ['repo', 'wt', 'origin.git'].map(d => join(dir, d))
+  const git = (cwd: string, ...args: string[]) => {
+    const r = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, stdout: 'pipe', stderr: 'pipe' })
+    if (r.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+    return r.stdout.toString().trim()
+  }
+  mkdirSync(repo)
+  git(dir, 'init', '-q', '--bare', origin)
+  git(repo, 'init', '-q', '-b', 'main')
+  git(repo, 'config', 'core.autocrlf', 'false')
+  // The user's own diff settings must not reach the page.
+  git(repo, 'config', 'diff.noprefix', 'true')
+  git(repo, 'config', 'diff.external', 'false')
+  git(repo, 'config', 'diff.suppressBlankEmpty', 'true')
+  git(repo, 'remote', 'add', 'origin', origin)
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i}\n`).join('')
+  for (const [name, text] of Object.entries({ edit: 'a\n\nb\n', gone: 'x\n', 'old name': lines, bin: '\0\u0001', kind: 'was a file\n' })) writeFileSync(join(repo, name), text)
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'base')
+  const gh: { args: string[]; input?: string }[] = []
+  let open = ''
+  const ws = new LocalWorkspace(async (args, input) => {
+    gh.push({ args, input })
+    if (args.includes('POST')) open = '5\nhttps://github.test/pull/5'
+    return { ok: true, out: open }
+  })
+  await ws.worktree(repo, wt, 'yap/12-x', 'main')
+  // main moves on: not this branch's change.
+  writeFileSync(join(repo, 'later'), 'x')
+  git(repo, 'add', '-A')
+  git(repo, 'commit', '-qm', 'later')
+
+  // Committed: a rename, a binary, a file turned symlink. Then staged, unstaged and untracked on top.
+  git(wt, 'mv', 'old name', 'néw "name"'.replaceAll('"', process.platform === 'win32' ? "'" : '"'))
+  writeFileSync(join(wt, 'bin'), '\0\u0002')
+  git(wt, 'add', '-A')
+  writeFileSync(join(dir, 'target'), 'edit')
+  git(wt, 'update-index', '--cacheinfo', `120000,${git(wt, 'hash-object', '-w', join(dir, 'target'))},kind`)
+  git(wt, 'commit', '-qm', 'one')
+  git(wt, 'checkout', '-q', '--', 'kind')
+  const head = git(wt, 'rev-parse', 'HEAD')
+  assert.equal((await ws.changes(wt, 'main')).uncommitted, false)
+  git(wt, 'rm', '-q', 'gone')
+  // A lone CR and a U+2028 before text that looks like a header.
+  writeFileSync(join(wt, 'edit'), 'a\n\nB\rdiff --git a/x b/x\u2028@@ -1 +1 @@\n')
+  writeFileSync(join(wt, 'new'), 'n\n')
+  const [status, index] = [git(wt, 'status', '--porcelain'), git(wt, 'ls-files', '-s')]
+  const c = await ws.changes(wt, 'main')
+  assert.deepEqual([git(wt, 'status', '--porcelain'), git(wt, 'ls-files', '-s')], [status, index], "the agent's index didn't move")
+  assert.deepEqual([c.head, c.commits, c.uncommitted], [head, 1, true])
+  const by = Object.fromEntries(c.files.map(f => [f.path, f]))
+  const shape = (p: string) => [by[p].status, by[p].additions, by[p].deletions, by[p].binary]
+  assert.equal(c.files.length, 6)
+  assert.deepEqual(shape('bin'), ['modified', 0, 0, true])
+  assert.equal(by.bin.patch, '')
+  assert.deepEqual(shape('gone'), ['deleted', 0, 1, false])
+  assert.deepEqual(by.new, { path: 'new', status: 'added', additions: 1, deletions: 0, binary: false, patch: '@@ -0,0 +1 @@\n+n' })
+  assert.deepEqual(by.edit.patch, '@@ -1,3 +1,3 @@\n a\n \n-b\n+B\rdiff --git a/x b/x\u2028@@ -1 +1 @@')
+  assert.equal(shape('kind')[0], 'modified')
+  const renamed = c.files.find(f => f.status === 'renamed')!
+  assert.deepEqual([renamed.from, renamed.path.startsWith('néw '), renamed.patch], ['old name', true, ''])
+
+  // What is pushed is the commit, wherever the branch went; a rejected push is said, not forced.
+  assert.equal((await ws.push(wt, head, 'yap/12-x')).ok, true)
+  assert.equal(git(origin, 'rev-parse', 'refs/heads/yap/12-x'), head)
+  assert.equal((await ws.push(wt, git(repo, 'rev-parse', 'main'), 'yap/12-x')).ok, false)
+  const pr = { branch: 'yap/12-x', base: 'main', title: '--title "a" $(b)', body: '-b "c"\n`d`' }
+  assert.deepEqual(await ws.pull('acme/app', pr), { number: 5, url: 'https://github.test/pull/5' })
+  assert.deepEqual(JSON.parse(gh[1].input!), { title: pr.title, body: pr.body, head: 'yap/12-x', base: 'main' })
+  assert.ok(gh.every(g => !g.args.some(a => a.includes('$('))), 'the title is never an argument')
+  assert.equal((await ws.pull('acme/app', pr)).number, 5)
+  assert.equal(gh.length, 3, 'one that is there already is found, not opened twice')
+  await ws.cleanup(repo, wt, 'yap/12-x')
+  assert.equal(existsSync(wt), false)
+  await assert.rejects(ws.changes(wt, 'main'), /worktree is gone/)
+  rmSync(dir, { recursive: true, force: true })
+}
 assert.equal(rooted('Read /repo/src/a.ts and /repo2/b', '/repo', false), 'Read src/a.ts and /repo2/b')
 assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts')
 
@@ -1049,6 +1266,18 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.equal((await B('will-edit', { path: 'y.ts' })).messages, undefined, 'the answer goes to the asker only')
   assert.deepEqual((await reg.peers('/repo')).find(s => s.name === 'auth')!.unanswered, [])
   await assert.rejects(web('say', { project: 'app', to: 'user', text: 'x' }), /you are the user/)
+  // Mid-turn or not, and a message that keeps a turn going keeps it busy.
+  const busy = async () => ((await web('sessions', {})) as any[]).find(s => s.name === 'auth').busy
+  assert.equal(await busy(), true)
+  await A('idle')
+  assert.equal(await busy(), false)
+  await A('turn', { prompt: 'go on' })
+  assert.equal(await busy(), true)
+  await web('say', { project: 'app', to: 'auth', text: 'one more thing' })
+  await A('idle')
+  assert.equal(await busy(), true, 'mail at the end of its turn carries it on')
+  await A('idle', { continuing: true })
+  assert.equal(await busy(), false)
   assert.match((await as('cccc3333')('join', { name: 'user' })).context, /You are session @user-2\./, '`user` is taken')
 
   const { id: sp } = (await web('spawn', { project: 'app', text: 'tidy the README' })) as any

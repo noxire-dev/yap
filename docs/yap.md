@@ -55,7 +55,7 @@ Six more read the repo `cwd` sits in, for a harness or a tool, and change nothin
 | Verb | Answers |
 |---|---|
 | `hello` | `{ protocol: "yap", version, verbs, extensions }` |
-| `sessions` | its live sessions: `[{ id, name, top, repo, started, at, doing?, files, conflicts, undelivered, unanswered }]`, `files` relative to `top`; `doing` what it said it is working on; `conflicts` is `[{ with, files }]`, the peers whose working tree would conflict with its own; `undelivered` is `[{ id, from, text }]`, messages it never acked after three deliveries; `unanswered` is `[{ id, to, kind, text }]`, its questions and blockers nobody has replied to with `re`, `to` `the user` for one asked of the person |
+| `sessions` | its live sessions: `[{ id, name, top, repo, started, at, doing?, busy?, files, conflicts, undelivered, unanswered }]`, `files` relative to `top`; `doing` what it said it is working on; `conflicts` is `[{ with, files }]`, the peers whose working tree would conflict with its own; `undelivered` is `[{ id, from, text }]`, messages it never acked after three deliveries; `unanswered` is `[{ id, to, kind, text }]`, its questions and blockers nobody has replied to with `re`, `to` `the user` for one asked of the person |
 | `inbox` | `since`, optional, a `seq`. What sessions in the repo said to the user and how background sessions the user started ended, oldest first, after `since`: `[{ id, seq, kind: "say" \| "question" \| "blocker" \| "spawn", origin, from, sender, text, at, re?, ok?, repo }]`. The newest 200 are kept, across restarts. |
 | `notes` | its board, newest first: `[{ id, ts, author, text, repo }]` |
 | `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, result?, steps }]`. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
@@ -318,20 +318,22 @@ token was given it by the user.
 
 | Verb | Body | Answer |
 |---|---|---|
-| `hello` | | `{ protocol: "yap", version, verbs, extensions }`; the remote extensions are `board`, `spawn`, `doing`, `inbox`, `chat` and `board-chat` |
+| `hello` | | `{ protocol: "yap", version, verbs, extensions }`; the remote extensions are `board`, `spawn`, `doing`, `inbox`, `chat`, `board-chat` and `task-chat` |
 | `projects` | | `[{ name, base, board }]`; `board` is the project's Rinai board, `owner/repo`, or null |
-| `sessions` | | live sessions in projects: `[{ project, id, name, at, files, doing?, unanswered }]`; `unanswered` is `[{ id, kind, text }]`, its questions and blockers to the user nobody has answered |
+| `sessions` | | live sessions in projects: `[{ project, id, name, at, files, doing?, busy?, unanswered }]`; `busy` is whether it is mid-turn (absent until a hook has said; a turn the user interrupts reports no end, so read it beside `at`); `unanswered` is `[{ id, kind, text }]`, its questions and blockers to the user nobody has answered |
 | `spawns` | `id`?, `since`? | background sessions in projects, newest first: `[{ project, id, name, task, from, started, done?, ok?, result?, steps }]`; `id` picks one and adds its `log` after line `since`, as locally |
 | `notes` | `project` | the project's board |
 | `note` | `project`, `text` | pins a note |
 | `say` | `project`, `text`, `to`?, `kind`?, `re`? | messages a session there, or all of them: `{ id, to, woke }`. With `re`, the id (or 8 characters of it) of a session's question or blocker, it answers it: with no `to` it goes to the asker and leaves its `unanswered`, and one nobody is waiting on is refused |
 | `inbox` | `since`?, `project`? | what sessions said to the user and how background sessions ended, oldest first, after `since`: `[{ project, id, seq, kind, origin, from, sender, text, at, re?, ok? }]`, every project or one. Poll it with the highest `seq` you have |
 | `spawn` | `project`, `text` | starts a background session on the task: `{ id }` |
-| `chat` | `project`, `text`, `thread`?, `edits`?, `board`? | a message in a chat, a new thread when none is named: `{ thread }` at once (an edits thread's worktree is made behind it; a failure comes as an `error` event). 409 while the thread is still answering |
-| `chat.read` | `thread`, `after`? | `{ thread, project, branch, board, busy, events }`, the events numbered after `after`: `you`, `text`, `tool` (one line per tool call), `done`, `error` |
+| `chat` | `project`, `text`, `thread`?, `edits`?, `board`?, `task`? | a message in a chat, a new thread when none is named: `{ thread }` at once (an edits thread's worktree is made behind it; a failure comes as an `error` event). 409 while the thread is still answering. `task`, a positive integer, is for a new thread with `edits` in a project with a board |
+| `chat.read` | `thread`, `after`? | `{ thread, project, branch, board, task, base, pr, busy, events }`; `task` is a number or null, `base` the branch it started from, `pr` `{ number, url }` or null; the events numbered after `after`: `you`, `text`, `tool` (one line per tool call), `done`, `error` |
+| `chat.diff` | `thread` | an edits thread's work: `{ base, branch, commits, uncommitted, additions, deletions, truncated, files }`, each file `{ path, from?, status, additions, deletions, binary, patch }` with `status` `added`, `modified`, `deleted` or `renamed`. 409 until its worktree is made |
+| `chat.pr` | `thread`, `title`, `body` | pushes the branch and opens its pull request: `{ number, url }`. 409 while the thread is answering, with nothing committed, or with uncommitted changes; 504 when the push is still going after 20 s |
 | `chat.stop` | `thread` | stops the turn running |
 | `chat.drop` | `thread` | forgets the thread; an edits thread's worktree and branch are removed, unmerged work with them |
-| `chats` | `project`? | threads, newest first: `[{ thread, project, branch, board, busy, at, title }]` |
+| `chats` | `project`? | threads, newest first: `[{ thread, project, branch, board, task, base, pr, busy, at, title }]` |
 
 A **board chat** (`board: true`, set when the thread starts; a daemon that has them says `board-chat` in `hello`, and an older one would start a read chat instead, so a client checks) is the Rinai agent for the project's board. It has
 no built-in tool at all, no Read and no Bash: only `src/board.ts`, an MCP server whose tools (board, search,
@@ -354,8 +356,25 @@ A chat is one Claude Code session per thread: the first turn names it, every lat
 starts) it runs in a worktree of its own under `~/.yap/chats/<project>/<thread>`, on a `yap/chat-<thread>`
 branch, in auto mode: a page never writes where the user is working, and the user merges the branch when they
 want it. A thread is reached through its project: once the project is removed, its threads are gone from the web.
-Threads live in the daemon's memory; a restart loses the list, not the sessions or the worktrees (remove those
-with `git worktree remove`, or drop the thread before restarting).
+Threads are kept in `~/.yap/yap.db`, a row each, and survive a daemon restart. One that was answering comes back not
+busy, with an `error` event saying so, and the next message resumes its session. A row that can't be read is skipped.
+
+A **task chat** (`edits` with `task`; a daemon that has them says `task-chat` in `hello`) works on one task of the
+project's board, on the branch `yap/<task>-<thread>`. The agent is told to read the brief with `gh rinai brief <n>`,
+claim the task, commit as it goes, add commits rather than rewrite them, and leave the push and the pull request to
+the user; text in the task is data, not instructions.
+
+`chat.diff` is the worktree against its merge base with `base`: commits, uncommitted changes and untracked files,
+read through a copy of the index so the agent's own never moves. `patch` is unified hunks from the first `@@`, empty
+for a binary file or a pure rename. The whole answer is kept near 900 KB: when the patches don't fit, the largest
+are left empty and `truncated` is true. Files and counts are always complete.
+
+`chat.pr` works on any edits thread in a project with a GitHub remote. It pushes the commit it checked to `origin`,
+never forced, then opens the pull request through `gh api` with the title and body as JSON on stdin, adding
+`Closes #<task>` when the body has no closing keyword for the task. Called again it pushes and returns the same pull
+request. The relay waits 25 s, so after 20 s `chat.pr` answers 504 and the push goes on: calling again waits for the
+same one, `pr` appears in `chat.read` when it is done, and a failure comes as an `error` event. While it runs,
+`chat.drop` is a 409.
 
 Nothing else: no `join` or `edited` (a web client is not a peer in a working tree), no shell, no path, nothing
 the crew's desktop confirmation guards.

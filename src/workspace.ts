@@ -10,12 +10,13 @@ const real = (p: string) => {
     return resolve(p)
   }
 }
+import { type Gh, spawnGh } from './board'
 import { childEnv } from './env'
-import type { Ran, Workspace } from './ports'
+import type { Change, Ran, Workspace } from './ports'
 
 // windowsHide: the daemon has no console, so without it every child would open a visible one.
-async function sh(cmd: string[], cwd: string, env?: Record<string, string>): Promise<Ran & { code: number; out: string }> {
-  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', windowsHide: true, ...(env ? { env: { ...process.env, ...env } } : {}) })
+async function sh(cmd: string[], cwd: string, env?: Record<string, string>, signal?: AbortSignal): Promise<Ran & { code: number; out: string }> {
+  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', windowsHide: true, signal, ...(env ? { env: { ...process.env, ...env } } : {}) })
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
   return { ok: code === 0, log: (out + err).trim(), code, out }
 }
@@ -23,8 +24,37 @@ async function sh(cmd: string[], cwd: string, env?: Record<string, string>): Pro
 const git = (cwd: string, ...args: string[]) => sh(['git', ...args], cwd)
 
 const GATE_TIMEOUT = 15 * 60_000
+const PUSH_TIMEOUT = 5 * 60_000
+
+/** `git diff-tree --raw --numstat -z` and the same diff's patch, as one list. Both list the files in one order. */
+function changesOf(listed: string, patch: string): Change[] {
+  const t = listed.split('\0')
+  const files: (Change & { type: string })[] = []
+  let i = 0
+  while (t[i]?.startsWith(':')) {
+    const type = t[i++].split(' ')[4][0]
+    const from = type === 'R' ? t[i++] : undefined
+    const status = type === 'A' ? 'added' : type === 'D' ? 'deleted' : type === 'R' ? 'renamed' : 'modified'
+    files.push({ path: t[i++], ...(from === undefined ? {} : { from }), status, additions: 0, deletions: 0, binary: false, patch: '', type })
+  }
+  // Split on '\n' itself: a regex's ^ also matches after a lone CR or U+2028 inside a line of the file.
+  const chunks = `\n${patch}`.split('\ndiff --git ').slice(1)
+  const hunks = (chunk = '') => {
+    const at = chunk.indexOf('\n@@ ')
+    return at < 0 ? '' : chunk.slice(at + 1).replace(/\n$/, '')
+  }
+  return files.map(({ type, ...f }) => {
+    const [added, deleted] = t[i++].split('\t')
+    if (type === 'R') i += 2 // a rename's numstat has its two paths as entries of their own
+    // A file that became a symlink is one entry and two patches: the old one deleted, the new one added.
+    const body = [hunks(chunks.shift()), ...(type === 'T' ? [hunks(chunks.shift())] : [])].filter(Boolean).join('\n')
+    return { ...f, additions: Number(added) || 0, deletions: Number(deleted) || 0, binary: added === '-', patch: body }
+  })
+}
 
 export class LocalWorkspace implements Workspace {
+  constructor(private gh: Gh = spawnGh) {}
+
   async root(dir: string) {
     if (!existsSync(dir)) return null
     const r = await git(dir, 'rev-parse', '--show-toplevel')
@@ -60,22 +90,78 @@ export class LocalWorkspace implements Workspace {
     return out
   }
 
-  async snapshot(top: string) {
+  /** The working tree as a git tree, untracked files included: `log` is its id, or why there is none. */
+  private async tree(top: string): Promise<Ran> {
     // A copy of the real index keeps its stat cache, so `add -A` rehashes only what changed; the real one is untouched.
     const index = resolve(top, (await git(top, 'rev-parse', '--git-path', 'index')).log)
     const tmp = join(tmpdir(), `yap-index-${randomUUID()}`)
     try {
       if (existsSync(index)) copyFileSync(index, tmp)
       const env = { GIT_INDEX_FILE: tmp }
-      if (!(await sh(['git', 'add', '-A'], top, env)).ok) return null
-      const tree = await sh(['git', 'write-tree'], top, env)
-      if (!tree.ok) return null
-      // ponytail: each snapshot leaves an unreachable commit for git gc to collect.
-      const c = await git(top, '-c', 'user.name=yap', '-c', 'user.email=yap@localhost', 'commit-tree', tree.log, '-p', 'HEAD', '-m', 'yap snapshot')
-      return c.ok ? c.log : null
+      const add = await sh(['git', 'add', '-A'], top, env)
+      return add.ok ? await sh(['git', 'write-tree'], top, env) : add
     } finally {
       rmSync(tmp, { force: true })
     }
+  }
+
+  async snapshot(top: string) {
+    const tree = await this.tree(top)
+    if (!tree.ok) return null
+    // ponytail: each snapshot leaves an unreachable commit for git gc to collect.
+    const c = await git(top, '-c', 'user.name=yap', '-c', 'user.email=yap@localhost', 'commit-tree', tree.log, '-p', 'HEAD', '-m', 'yap snapshot')
+    return c.ok ? c.log : null
+  }
+
+  async changes(dir: string, base: string) {
+    if (!existsSync(dir)) throw new Error('the worktree is gone from this machine')
+    const must = async (...args: string[]) => {
+      const r = await git(dir, ...args)
+      if (!r.ok) throw new Error(`git ${args.find(a => !a.startsWith('-'))}: ${r.log}`)
+      return r.out
+    }
+    const tree = await this.tree(dir)
+    if (!tree.ok) throw new Error(`git add: ${tree.log}`)
+    const [head, committed] = (await must('rev-parse', 'HEAD', 'HEAD^{tree}')).trim().split(/\s+/)
+    const from = (await must('merge-base', base, head)).trim()
+    // Two fixed trees, so both reads agree whatever the agent does meanwhile. diff-tree, not diff: the user's own
+    // diff settings (noprefix, an external tool, color) don't reach it.
+    const diff = ['diff-tree', '-r', '-M', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '-U3']
+    const [count, listed, patch] = await Promise.all([
+      must('rev-list', '--count', `${from}..${head}`),
+      must(...diff, '--raw', '--numstat', '-z', from, tree.log),
+      must('-c', 'diff.suppressBlankEmpty=false', ...diff, '-p', from, tree.log),
+    ])
+    return { head, commits: Number(count), uncommitted: tree.log !== committed, files: changesOf(listed, patch) }
+  }
+
+  async push(dir: string, sha: string, branch: string) {
+    // Nobody is at the machine to answer a sign-in prompt, git's own or the credential manager's window.
+    const env = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
+    const push = sh(['git', 'push', 'origin', `${sha}:refs/heads/${branch}`], dir, env, AbortSignal.timeout(PUSH_TIMEOUT))
+    // A helper git leaves behind can hold the output open past the kill, so the wait ends on its own clock.
+    let timer: Timer | undefined
+    const late = new Promise<Ran>(r => (timer = setTimeout(() => r({ ok: false, log: 'it took more than five minutes' }), PUSH_TIMEOUT)))
+    const r = await Promise.race([push, late]).finally(() => clearTimeout(timer))
+    // A remote's URL can carry a token, and this text goes to the web.
+    return { ok: r.ok, log: r.log.replace(/\/\/[^/@\s]+@/g, '//') }
+  }
+
+  async pull(slug: string, pr: { branch: string; base: string; title: string; body: string }) {
+    // The API with JSON on stdin, not `gh pr create`: a title that starts with a dash or holds quotes is only data.
+    // The slug is always github.com's, whatever GH_HOST says.
+    const api = async (args: string[], input?: string) => {
+      const r = await this.gh(['api', '--hostname', 'github.com', `repos/${slug}/pulls`, ...args], input)
+      if (!r.ok) throw new Error(`gh: ${r.out || 'no answer'}`)
+      const [number, url] = r.out.split(/\s+/)
+      return url ? { number: Number(number), url } : null
+    }
+    // One may be there already: opened, and the answer lost to a restart.
+    const there = await api(['-X', 'GET', '-f', `head=${slug.split('/')[0]}:${pr.branch}`, '-f', 'state=all', '--jq', '.[0:1][] | .number, .html_url'])
+    if (there) return there
+    const made = await api(['-X', 'POST', '--input', '-', '--jq', '.number, .html_url'], JSON.stringify({ title: pr.title, body: pr.body, head: pr.branch, base: pr.base }))
+    if (!made) throw new Error('gh: opened, but it did not say which pull request')
+    return made
   }
 
   async conflicts(dir: string, a: string, b: string) {

@@ -15,6 +15,8 @@ export interface Hello {
   protocol: 'yap'
   version: number
   verbs: string[]
+  /** What it can do beyond version 1: `task-chat` is `chat` with a task, `chatDiff` and `chatPr`. */
+  extensions?: string[]
 }
 
 export interface Project {
@@ -36,6 +38,8 @@ export interface Session {
   files: string[]
   /** What it said it is working on, in its own words. */
   doing?: string
+  /** Mid-turn. Absent until a hook has said; an interrupted turn reports no end, so read it beside `at`. */
+  busy?: boolean
   /** Its questions and blockers to the user nobody has answered; `say` with `re` answers one. */
   unanswered: { id: string; kind: 'question' | 'blocker'; text: string }[]
 }
@@ -92,8 +96,36 @@ export interface ChatRead {
   branch: string | null
   /** A board chat's board: the Rinai agent for it. */
   board?: string | null
+  /** The board's task it was started for. */
+  task: number | null
+  /** The branch it started from, which its diff and pull request are against. */
+  base: string
+  pr: { number: number; url: string } | null
   busy: boolean
   events: ChatEvent[]
+}
+
+/** An edits thread's worktree against its merge base with `base`: commits, uncommitted changes, untracked files. */
+export interface ChatDiff {
+  base: string
+  branch: string
+  commits: number
+  uncommitted: boolean
+  additions: number
+  deletions: number
+  /** A patch was cut to fit the relay's message; files and counts are complete. */
+  truncated: boolean
+  files: {
+    path: string
+    /** The path it was renamed from. */
+    from?: string
+    status: 'added' | 'modified' | 'deleted' | 'renamed'
+    additions: number
+    deletions: number
+    binary: boolean
+    /** Unified hunks from the first `@@`; empty when there are none, or when it was cut. */
+    patch: string
+  }[]
 }
 
 export interface ChatThread {
@@ -102,6 +134,9 @@ export interface ChatThread {
   branch: string | null
   /** A board chat's board: the Rinai agent for it. */
   board?: string | null
+  task: number | null
+  base: string
+  pr: { number: number; url: string } | null
   busy: boolean
   at: number
   title: string
@@ -114,7 +149,7 @@ export interface Note {
   text: string
 }
 
-/** A refusal from the relay or the machine. `status`: 400 bad call, 401 bad token, 429 too many running, 503 machine offline, 504 no answer. */
+/** A refusal from the relay or the machine. `status`: 400 bad call, 401 bad token, 409 not now (the message says why), 429 too many running, 503 machine offline, 504 no answer in time. */
 export class YapError extends Error {
   constructor(
     readonly status: number,
@@ -207,15 +242,29 @@ export class Yap {
 
   /**
    * A message in a chat with Claude Code on the machine; a new thread when none is named. Read-only in the project,
-   * unless the thread starts with `edits`: then it runs in a worktree and `yap/chat-*` branch of its own.
+   * unless the thread starts with `edits`: then it runs in a worktree and `yap/chat-*` branch of its own. With
+   * `task` too (a new edits thread only), it works on that task of the project's board, on `yap/<task>-<thread>`.
    */
-  chat(project: string, text: string, o: { thread?: string; edits?: boolean; board?: boolean } = {}) {
+  chat(project: string, text: string, o: { thread?: string; edits?: boolean; board?: boolean; task?: number } = {}) {
     return this.verb<{ thread: string }>('chat', { project, text, ...o })
   }
 
   /** The thread's events after `after` (0 for all), and whether it is still answering. Poll it while `busy`. */
   chatRead(thread: string, after = 0) {
     return this.verb<ChatRead>('chat.read', { thread, after })
+  }
+
+  /** What an edits thread has changed so far, committed or not. */
+  chatDiff(thread: string) {
+    return this.verb<ChatDiff>('chat.diff', { thread })
+  }
+
+  /**
+   * Push the thread's branch and open its pull request; again, push and get the same one. 409 while it answers, or
+   * with nothing committed, or uncommitted changes. 504: still pushing, so ask again, or watch `pr` in `chatRead`.
+   */
+  chatPr(thread: string, title: string, body = '') {
+    return this.verb<{ number: number; url: string }>('chat.pr', { thread, title, body })
   }
 
   /** Stop the turn running in the thread. */

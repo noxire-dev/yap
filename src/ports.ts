@@ -103,6 +103,10 @@ export interface Store {
   /** Background sessions yap started, each an opaque JSON blob, oldest first. */
   spawns(): string[]
   saveSpawn(id: string, data: string): void
+  /** Chat threads from the web, each an opaque JSON blob. */
+  chats(): string[]
+  saveChat(id: string, data: string): void
+  dropChat(id: string): void
   /** Messages sessions left for the user, each an opaque JSON blob, oldest first. */
   userMessages(): string[]
   /** Adds one and drops all but the newest `keep`. */
@@ -115,6 +119,19 @@ export interface Store {
 export interface Ran {
   ok: boolean
   log: string
+}
+
+/** One file of a working tree's changes. */
+export interface Change {
+  path: string
+  /** The path it was renamed from. */
+  from?: string
+  status: 'added' | 'modified' | 'deleted' | 'renamed'
+  additions: number
+  deletions: number
+  binary: boolean
+  /** Unified hunks, from the first `@@`; empty when there are none (binary, a pure rename, an empty file). */
+  patch: string
 }
 
 /** Git worktrees plus the one shell command the gate runs in them. */
@@ -143,6 +160,15 @@ export interface Workspace {
   mergeBase(dir: string, base: string): Promise<boolean>
   commitAll(dir: string, message: string): Promise<Ran>
   diff(repo: string, base: string, branch: string): Promise<string>
+  /**
+   * A worktree as it is (commits, uncommitted changes, untracked files) against its merge base with `base`, without
+   * touching its index. `head` is its commit, `commits` how many it has since the merge base.
+   */
+  changes(dir: string, base: string): Promise<{ head: string; commits: number; uncommitted: boolean; files: Change[] }>
+  /** Push the commit to `branch` on origin. Never forces and never prompts; gives up after five minutes. */
+  push(dir: string, sha: string, branch: string): Promise<Ran>
+  /** The pull request for `branch` on `slug`, opened when it has none yet. */
+  pull(slug: string, pr: { branch: string; base: string; title: string; body: string }): Promise<{ number: number; url: string }>
   /** Throw away uncommitted changes in a worktree, and with `to`, reset its branch to that commit. */
   discard(dir: string, to?: string): Promise<void>
   /** The commit a worktree has checked out. */

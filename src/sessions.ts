@@ -150,6 +150,8 @@ interface Session {
   claims?: Claim[]
   /** What it said it is working on, in its own words (`doing`): one line peers and the user see. */
   doing?: string
+  /** Mid-turn, as its hooks tell it. A turn the user interrupts reports no end, so read it beside `at`. */
+  busy?: boolean
 }
 
 /** `at`: made, or last renewed by the holder's edit under `path`. */
@@ -889,7 +891,7 @@ export class Sessions {
     const now = this.now()
     return [...this.all.values()]
       .filter(s => now - s.at <= LIVE)
-      .map(s => ({ id: s.id, name: s.name, top: s.top, repo: checkout(s.repo), started: s.started, at: s.at, terminal: s.terminal, doing: s.doing, files: [...s.files.keys()].map(f => relative(s.top, f).replace(/\\/g, '/')), conflicts: Object.entries(s.clash ?? {}).map(([id, files]) => ({ with: id, files })), undelivered: s.inbox.filter(m => (m.tries ?? 0) >= TRIES).map(({ id, from, text }) => ({ id, from, text })), unanswered: (s.unanswered ?? []).map(q => ({ ...q, to: q.to.map(id => (id === USER ? 'the user' : this.all.get(id))).map(o => (typeof o === 'string' ? o : o ? `@${this.tag(o)}` : 'a session that left')) })) }))
+      .map(s => ({ id: s.id, name: s.name, top: s.top, repo: checkout(s.repo), started: s.started, at: s.at, terminal: s.terminal, doing: s.doing, busy: s.busy, files: [...s.files.keys()].map(f => relative(s.top, f).replace(/\\/g, '/')), conflicts: Object.entries(s.clash ?? {}).map(([id, files]) => ({ with: id, files })), undelivered: s.inbox.filter(m => (m.tries ?? 0) >= TRIES).map(({ id, from, text }) => ({ id, from, text })), unanswered: (s.unanswered ?? []).map(q => ({ ...q, to: q.to.map(id => (id === USER ? 'the user' : this.all.get(id))).map(o => (typeof o === 'string' ? o : o ? `@${this.tag(o)}` : 'a session that left')) })) }))
   }
 
   /** The main checkout of the repo `cwd` sits in, as events and `list` name it. */
@@ -964,6 +966,9 @@ export class Sessions {
     if (call.ack !== undefined) s.inbox = s.inbox.filter(m => m.seq > call.ack!)
     const got: Message[] = []
     const a = await this.answer(verb, call, s, () => this.drain(s, got, call.ack))
+    // Mail at the end of a turn is a reason to carry on, so the turn isn't over.
+    if (verb === 'idle') s.busy = !!a.context
+    else if (['turn', 'will-run', 'ran', 'will-edit', 'edited'].includes(verb)) s.busy = true
     // Nothing to say is `{}`, never an empty field.
     const out = Object.fromEntries(Object.entries(a).filter(([, v]) => v)) as Answer
     return got.length ? { ...out, messages: got, seq: Math.max(...got.map(m => m.seq)) } : out

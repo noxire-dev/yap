@@ -35,14 +35,14 @@ export function remote(sessions: Sessions, projects: () => Project[], chats?: Ch
   const whose = (path: string) => projects().find(p => norm(path) === norm(p.path))?.name
   const text = (b: any) => String(b.text ?? '')
   const verbs: Record<string, (b: any) => unknown> = {
-    hello: () => ({ ...PROTOCOL, verbs: Object.keys(verbs), extensions: ['board', 'spawn', 'doing', 'inbox', ...(chats ? ['chat', 'board-chat'] : [])] }),
+    hello: () => ({ ...PROTOCOL, verbs: Object.keys(verbs), extensions: ['board', 'spawn', 'doing', 'inbox', ...(chats ? ['chat', 'board-chat', 'task-chat'] : [])] }),
     projects: () => projects().map(p => ({ name: p.name, base: p.base, board: p.tracker ?? null })),
     sessions: () =>
       sessions
         .list()
         .flatMap(s =>
           whose(s.repo)
-            ? [{ project: whose(s.repo), id: s.id.slice(0, 8), name: s.name, at: s.at, files: s.files, ...(s.doing ? { doing: s.doing } : {}), unanswered: s.unanswered.filter(q => q.to.includes('the user')).map(({ id, kind, text }) => ({ id: id.slice(0, 8), kind, text })) }]
+            ? [{ project: whose(s.repo), id: s.id.slice(0, 8), name: s.name, at: s.at, files: s.files, ...(s.doing ? { doing: s.doing } : {}), ...(s.busy === undefined ? {} : { busy: s.busy }), unanswered: s.unanswered.filter(q => q.to.includes('the user')).map(({ id, kind, text }) => ({ id: id.slice(0, 8), kind, text })) }]
             : [],
         ),
     inbox: b => {
@@ -70,10 +70,12 @@ export function remote(sessions: Sessions, projects: () => Project[], chats?: Ch
   // Chat: a Claude Code session the web talks to, read-only in the project, or with edits in a worktree of its own.
   if (chats) {
     verbs.chat = b =>
-      chats.say(project(b.project), text(b), typeof b.thread === 'string' ? b.thread : undefined, b.board === true ? 'board' : b.edits === true ? 'edits' : 'read')
+      chats.say(project(b.project), text(b), typeof b.thread === 'string' ? b.thread : undefined, b.board === true ? 'board' : b.edits === true ? 'edits' : 'read', b.task ?? null)
     // A thread is reached through its project: once the user removes the project, its threads are gone from the web.
     const mine = (b: any) => (project(chats.projectOf(String(b.thread))), String(b.thread))
     verbs['chat.read'] = b => chats.read(mine(b), Number(b.after) || 0)
+    verbs['chat.diff'] = b => chats.diff(mine(b))
+    verbs['chat.pr'] = b => chats.pr(mine(b), project(chats.projectOf(String(b.thread))), String(b.title ?? ''), String(b.body ?? ''))
     verbs['chat.stop'] = b => chats.stop(mine(b))
     verbs['chat.drop'] = b => chats.drop(mine(b), project(chats.projectOf(String(b.thread))).path)
     verbs.chats = b => {

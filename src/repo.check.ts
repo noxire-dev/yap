@@ -15,6 +15,15 @@ for (const v of ALL) {
   assert.ok(sdk.includes(`'${v}'`), `sdk/local.ts never calls the verb ${v}`)
 }
 
+// Every remote verb is in the spec and the web client.
+const web = read('sdk/remote.ts')
+const remoteVerbs = new Set([...read('src/bridge.ts').matchAll(/^ {4}(?:verbs\.(\w+)|verbs\['([\w.]+)'\]) = |^ {4}(\w+): (?:async )?(?:b|\(\)) =>/gm)].map(m => m[1] ?? m[2] ?? m[3]))
+assert.ok(remoteVerbs.has('hello') && remoteVerbs.has('chat.pr') && remoteVerbs.has('say'), 'the remote verbs are read from src/bridge.ts')
+for (const v of remoteVerbs) {
+  assert.ok(spec.includes(`| \`${v}\` |`), `docs/yap.md's remote table never names ${v}`)
+  assert.ok(web.includes(`'${v}'`), `sdk/remote.ts never calls ${v}`)
+}
+
 // Every MCP tool is listed in the spec's yap mcp paragraph.
 for (const [, tool] of mcp.matchAll(/name: '(yap_\w+)'/g)) assert.ok(spec.includes(tool), `docs/yap.md never names the MCP tool ${tool}`)
 
