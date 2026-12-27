@@ -110,7 +110,7 @@ yap.close(): void
 - Settings: `spawns` (3), `notify` ('all' | 'asks' | 'off', 'all'), `awake` (true: the computer does not sleep while an agent works).
 - CLI: `yap app` opens the window, `yap tray` starts the icon, `yap quit` ends both. Bare `yap` stays the terminal board.
 - Tray: `yap.exe tray` reads `~/.yap/token` and the stream. Icon states: idle, working, needs you, cannot reach yap. Left click opens
-  the window. Menu: what is running (3 lines), Open yap, Open Rinai, Pause new agents?, Quit yap (says it when agents are working). It starts yap when it is not running and
+  the window. Menu: what is running (3 lines), Open yap, Open Rinai, Quit yap (says it when agents are working). It starts yap when it is not running and
   brings it back when it dies, and it is what runs at login, so a person sees that yap is on.
 
 ## Results
