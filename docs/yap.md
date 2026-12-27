@@ -148,6 +148,21 @@ answer then carries the message and instructions in `context`. Rules:
 - What would skip a check (approving past the reviewer, changing a gate, forgetting a project) is confirmed on
   the desktop, which the token holder can't do. Not part of YAP; it belongs to the crew.
 
+## Folders yap works in
+
+A session can be in a repo somebody else wrote, so what lies in the folder is never run for being there:
+
+- A program is started by its full path, looked up on the PATH each time and without the PATH's relative entries (`src/start.ts`).
+  Windows would otherwise take a `git.exe` in the folder first. What yap starts through a `.cmd` gets
+  `NoDefaultCurrentDirectoryInExePath=1`, so the `node` behind an npm shim is the PATH's too.
+- Bun reads `bunfig.toml` and `.env` where it is started. The plugin's hook, the daemon, the icon and what `yap setup` writes for
+  Codex and Cursor start it with `--no-env-file --config=<yap>/src/empty.toml`; the daemon runs in `~/.yap`. Codex's hooks call
+  `~/.yap/bin/hook` (`hook.cmd` on Windows), which `yap setup` writes.
+- A `yap` typed in a folder drops what the folder's `.env` set, since no flag can reach it: Bun's launcher on Windows and `env` on Linux
+  read a `#!` line with flags in ways that exclude each other. For the same reason that folder's `bunfig.toml` is still read
+  then, before yap's first line, and Bun's Windows launcher looks for `bun.exe` in the folder when none is beside it.
+- A project's own commands (`gate`, `setup`, `dev`) and the agents run what is in the repo: that is what they are for.
+
 ## The wire
 
 `POST http://127.0.0.1:4170/yap/<verb>` (`YAP_PORT` moves it) with `x-yap-token` and a JSON body:
@@ -444,7 +459,9 @@ encrypted, 413 too big, 429 too many. A refusal from the computer keeps its stat
 
 ### Remote verbs
 
-Every call names a `project`, one the user registered with yap, never a path. Sessions, spawns and notes
+Every call names a `project`, one the user registered with yap, never a path. A name is one folder's for good, also after
+the project is removed: a second folder called `app` becomes `app-2`, so a chat or a start left for later never ends up in
+another folder, and the same folder added again has its name and its chats back. Sessions, spawns and notes
 outside registered projects don't exist as far as the web is concerned. The sender is the user: whoever holds a
 token was given it by the user.
 
@@ -510,7 +527,8 @@ of its own, and nothing it runs reaches the network. So it can't commit, install
 gives it the task's brief; and claims the task. A board chat is Claude Code's only.
 
 **Setup.** A project's `setup` command runs once in each new worktree, before the agent's first turn, 15 minutes at most,
-with `YAP_PROJECT` set to the checkout's path (`copy "%YAP_PROJECT%\.env" .`). All it printed is kept beside the worktree, in
+with `YAP_PROJECT` set to the checkout's path (`copy "%YAP_PROJECT%\.env" .`). Keep the quotes: a folder's name can hold a space or an `&`, and cmd would run what follows an
+unquoted `&` as a command of its own (in sh, `"$YAP_PROJECT"`). All it printed is kept beside the worktree, in
 `<thread>.setup.log`, until the thread is dropped. When it fails the agent is told its last lines and works all the same.
 
 **Queue.** The message that waits is sent when the turn ends well. After a failure, a stop or a restart it stays, and goes after

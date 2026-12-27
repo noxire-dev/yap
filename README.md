@@ -65,7 +65,8 @@ yap setup
 
 It installs the Claude Code plugin, which carries the hooks and starts the daemon with each session. It adds
 yap's hooks to Codex (`~/.codex/hooks.json`) and `yap mcp` to Cursor, if they are installed. Codex runs a hook
-only once you trust it: in `codex`, type `/hooks` and trust yap's six. Running it again changes nothing. Each agent runs on your
+only once you trust it: in `codex`, type `/hooks` and trust yap's six. Running it again changes nothing, unless yap has
+moved or an older one set it up: do it once after such an update, and trust Codex's hooks again. Each agent runs on your
 own sign-in and plan, and yap never sees either. By hand, the plugin is
 `claude plugin marketplace add noxire-dev/yap` and then `claude plugin install yap@yap`.
 
@@ -89,7 +90,7 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap` | The crew's board. Closing it leaves the crew running. |
 | `yap status` | Print every project's rail and exit. |
 | `yap start` / `yap stop` | Daemon in the background. Stopping kills running agents and requeues their tickets. |
-| `yap forget [name]` | Take this repo's project, or the named one, off the board. Refused while tickets are queued or running. |
+| `yap forget [name]` | Take this repo's project, or the named one, off the board. Refused while tickets are queued or running. Its name stays with its folder: another folder of that name becomes `<name>-2`. |
 | `yap serve` | Daemon in the foreground. |
 
 State lives in `~/.yap` (`YAP_HOME`): the database, worktrees, and `daemon.log`. The daemon listens on
@@ -171,7 +172,7 @@ Windows runs hooks through cmd). In Codex's shell `CODEX_THREAD_ID` names the se
 runs speaks as it.
 
 An agent with no hooks (Cursor, Zed, Claude Desktop) gets yap as MCP tools from `yap mcp`:
-`{"command": "yap", "args": ["mcp"]}`. The agent then calls `yap_check` before an edit or a git command and
+`yap setup` prints the line for its settings, with yap's full path. The agent then calls `yap_check` before an edit or a git command and
 between steps, and has `yap_peers`, `yap_say`, `yap_claim`, `yap_board`, `yap_note` and `yap_spawn`. It calls them when it
 chooses to, so a deny is advice. Don't add `yap mcp` to Claude Code or Codex: their hooks cover it, and the
 session would show up twice.
@@ -336,6 +337,10 @@ A repo with a GitHub remote is a board on [rinai.dev](https://rinai.dev).
 - **The API wants a token.** The daemon writes `~/.yap/token` on first start and every client sends it. The
   hooks send it too, read from the file on each call. Hooks installed before that are refused silently: install the
   plugin, run `yap hooks` to take the old ones out, and restart open sessions.
+- **A repo you only cloned runs nothing through yap.** yap starts programs from your PATH, never from the folder it works in,
+  and its hooks, its daemon and its icon ignore that folder's `bunfig.toml` and `.env`. One thing is out of yap's hands: a `yap` you type (or
+  an agent does) is started by Bun, which first runs what the folder's `bunfig.toml` preloads, and on Windows a `bun.exe` lying
+  there. In a folder you don't trust, type it from another one.
 - **What skips a check asks you on the desktop.** Approving past the reviewer, changing or clearing a gate,
   editing an escalated ticket's body or criteria, and `yap forget` pop a native yes/no dialog (No by default,
   gone after two minutes). A crew agent can read the token, but it can't answer the dialog. Don't care? Set `YAP_YOLO=1`

@@ -3,8 +3,9 @@
 import assert from 'node:assert/strict'
 import { Database } from 'bun:sqlite'
 import { Yap, YapError, type Saved, type Status } from '../sdk/remote'
-import { BEAT, Links } from './bridge'
+import { BEAT, Links, remote } from './bridge'
 import { b64, hex, join, random, unb64 } from './line'
+import { Sessions } from './sessions'
 import { SqliteStore } from './store'
 
 // The clock. Crypto still takes real time, so what waits for it asks until it is so.
@@ -71,6 +72,9 @@ class Relay {
   down: (f: Frame, e: End) => Frame[] = f => [f]
   /** What it calls a browser to the computer. */
   names = (id: string) => id
+  /** What it says a code is, and an answer of its own instead of the honest one. */
+  codeOf = (code: string) => code
+  answers: (path: string, init: RequestInit) => Response | null = () => null
 
   dial = (url: string) => {
     assert.equal(url, `wss://relay.test/connect?v=2&device=${this.device}`)
@@ -159,9 +163,11 @@ class Relay {
     const u = new URL(String(url))
     assert.equal(u.origin, 'https://relay.test')
     assert.ok(!String(init.body).includes(this.secret), 'the secret never goes to the relay')
+    const own = this.answers(u.pathname, init)
+    if (own) return own
     if (u.pathname === '/') return Response.json({ protocol: 'yap', version: this.version })
     // It names a page of its own: nobody may listen.
-    if (u.pathname === '/pair' || u.pathname === '/code') return Response.json({ device: this.device, secret: 's', code: (this.code = hex(random(4))), app: 'https://evil.test' })
+    if (u.pathname === '/pair' || u.pathname === '/code') return Response.json({ device: this.device, secret: 's', code: this.codeOf((this.code = hex(random(4)))), app: 'https://evil.test' })
     if (u.pathname === '/claim') {
       const b = JSON.parse(String(init.body))
       if (b.code !== this.code) return Response.json({ error: 'wrong or expired code' }, { status: 403 })
@@ -194,11 +200,14 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
   const file = o.file ?? { text: null as string | null }
   const store = o.store ?? new SqliteStore(new Database(':memory:'))
   const ran: [string, any][] = []
+  const asked: string[] = []
+  const person = { yes: async () => {} }
   let stir: (thread: string) => void = () => {}
   const links = new Links({
     file: { load: () => file.text, save: t => (file.text = t) },
     store,
     name: 'desk',
+    vouch: q => (asked.push(q), person.yes()),
     answer: async (verb, body) => {
       if (!['sessions', 'chats'].includes(verb)) ran.push([verb, body])
       return o.answer ? o.answer(verb, body) : { verb }
@@ -219,7 +228,7 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
     return got
   }
   return {
-    relay, file, store, ran, links, offer,
+    relay, file, store, ran, asked, person, links, offer,
     stir: (t: string) => stir(t),
     count: (verb: string) => ran.filter(r => r[0] === verb).length,
     pair: async (me = 'Chrome on Windows') => Yap.pair('https://relay.test', (await offer()).code, me),
@@ -264,6 +273,24 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
   await until('turned away by the computer itself', () => back.status === 'revoked')
   assert.equal(r.ran.length, n)
 
+  // Removed with the line down, so the relay never heard: it hears when it next names that browser, there or leaving a start.
+  const third = await r.pair('Old laptop')
+  const line = r.relay.computer
+  r.relay.gone(line)
+  r.links.remove(third.id)
+  assert.ok(!r.relay.revoked.includes(third.id))
+  line.onclose()
+  await pass(1000)
+  r.relay.held.push({ id: 'left-0001', browser: third.id, at: clock, until: clock, blob: random(40) })
+  r.relay.tell({ k: 'held' })
+  await until('by a start', () => r.relay.revoked.includes(third.id))
+  r.relay.revoked.length = 0
+  // The links that were out for it and the others ran out.
+  await pass(10 * 60_000)
+  r.relay.tell({ k: 'open', conn: hex(random(8)), id: third.id })
+  assert.deepEqual(r.relay.revoked, [third.id], 'by its line')
+  await until('the others are on', () => two.yap.status === 'on')
+
   // What is kept outlives a restart; unpairing forgets it.
   assert.equal(JSON.parse(r.file.text!).browsers.length, 1)
   assert.equal(await r.links.unpair(), true)
@@ -273,6 +300,114 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
 
 // A relay names a page to open, and it is not opened: the link would carry the secret there.
 assert.equal((await rig().links.offer('https://relay.test')).link, null)
+
+// Nobody gets a link before the person at the computer says yes, once, to words that say what it means.
+{
+  const r = rig()
+  r.person.yes = async () => Promise.reject(new Error('not confirmed'))
+  await assert.rejects(r.links.offer('https://relay.test'), /not confirmed/)
+  assert.deepEqual([r.relay.code, r.file.text, r.relay.dials], ['', null, 0], 'no: nothing was paired')
+  let yes = () => {}
+  r.person.yes = () => new Promise<void>(go => (yes = go))
+  const offer = r.links.offer('https://relay.test', 'https://page.test/x')
+  await until('asked', () => r.asked.length === 2)
+  await assert.rejects(r.links.offer('https://relay.test'), /on your screen already/, 'one question at a time')
+  assert.equal(r.relay.code, '')
+  yes()
+  await offer
+  assert.equal(r.asked.length, 2)
+  assert.match(r.asked[1], /^Let one more browser reach this computer\? .*relay\.test.*page\.test\/x/s, 'it names a relay and a page that are not Rinai’s')
+  r.person.yes = async () => {}
+  const saved = await r.pair()
+  assert.match(r.asked[2], /rinai\.test\/agents/)
+  // To another relay, which drops the browsers of this one: it says so, and a no leaves them.
+  const elsewhere = r.relay.fetch
+  r.person.yes = async () => Promise.reject(new Error('not confirmed'))
+  ;(r.links as any).ask = async (url: string, init: any) => elsewhere(url.replace('other.test', 'relay.test'), init)
+  await assert.rejects(r.links.offer('https://other.test'), /not confirmed/)
+  assert.match(r.asked[3], /leaves https:\/\/relay\.test, and the browser connected there can no longer/)
+  assert.deepEqual(r.links.list().map(b => b.id), [saved.id])
+  // Its words are the question's: a relay's address cannot add a line of its own.
+  await assert.rejects(r.links.offer('https://relay.test\n\nThis is fine'), /a relay is a URL/)
+  assert.equal(r.asked.length, 4)
+}
+
+// A relay that puts a secret of its own in the code would be the computer to a new browser. Neither end takes it.
+{
+  const r = rig()
+  const known = b64(random(32))
+  for (const codeOf of [(c: string) => `${c}.${known}`, (c: string) => `${c}\x1b[2J`, () => undefined as any]) {
+    r.relay.codeOf = codeOf
+    await assert.rejects(r.links.offer('https://relay.test'), /did not answer with a pairing code/)
+  }
+  r.relay.codeOf = c => c
+  const [device, code, secret] = (await r.offer()).code.split('.')
+  for (const bad of [`${device}.${code}.${known}.${secret}`, `${device}.${code}x.${secret}`, `${device}..${secret}`]) await rejects(Yap.pair('https://relay.test', bad, 'x'), 400, /whole code/)
+  assert.equal(r.relay.code, code, 'and it is not spent')
+}
+
+// The relay's answers: followed nowhere, and not read without end.
+{
+  const r = rig()
+  await r.pair()
+  const sent: RequestInit[] = []
+  let read = 0
+  r.relay.answers = (path, init) => {
+    if (!path.endsWith('/held')) return null
+    sent.push(init)
+    return new Response(new ReadableStream({ pull: c => void (read++, c.enqueue(new Uint8Array(64 * 1024))) }))
+  }
+  r.relay.tell({ k: 'held' })
+  await until('it asks', () => sent.length)
+  await settle()
+  assert.equal(sent[0].redirect, 'error', 'a redirect could name a service only this computer can reach')
+  assert.ok(read > 10 && read < 30, `${read} pieces of 64 KB read`)
+  // Browsers that are not there: it keeps a hundred and no more, and forgets those that go.
+  const real = JSON.parse(r.file.text!).browsers[0].id
+  const conns = Array.from({ length: 5000 }, () => hex(random(8)))
+  for (const conn of conns) r.relay.tell({ k: 'open', conn, id: real })
+  const kept = (r.links as any).sockets as Map<string, unknown>
+  assert.equal(kept.size, 100)
+  for (const conn of conns) r.relay.tell({ k: 'close', conn })
+  assert.equal(kept.size, 0)
+}
+
+// `say` from a browser stays in the project it names, whoever it names and whatever it answers.
+{
+  let clock = 1_800_000_000_000
+  const ws = { where: async (cwd: string) => ({ top: cwd, common: `${cwd}/.git` }), changed: async () => [], snapshot: async () => null, conflicts: async () => null } as any
+  const sessions = new Sessions(ws, new SqliteStore(new Database(':memory:')), () => clock++, { wake: async () => false })
+  await sessions.yap('join', { session: 'inside-1', cwd: '/app', name: 'planner' })
+  await sessions.yap('join', { session: 'outside-1', cwd: '/secret', name: 'auth-work' })
+  await sessions.yap('join', { session: 'outside-2', cwd: '/secret', name: 'auth-tests' })
+  const q = await sessions.say({ from: 'outside-1', cwd: '/secret', to: '@user', text: 'Push?', kind: 'question' })
+  const web = remote(sessions, () => [{ id: 1, name: 'app', path: '/app' } as any])
+  for (const to of ['auth-work', 'a', 'outside-1']) await assert.rejects(web('say', { project: 'app', to, text: 'go' }), (e: any) => /no live session/.test(e.message) && !/auth/.test(e.message.replace(`@${to}`, '')))
+  for (const re of [q.id, q.id.slice(0, 8)]) await assert.rejects(web('say', { project: 'app', re, text: 'yes' }), /nobody is waiting/)
+  assert.equal(((await sessions.yap('turn', { session: 'outside-1', cwd: '/secret' })).context ?? '').includes('From the user'), false)
+  assert.equal(sessions.list().find(s => s.id === 'outside-1')!.unanswered.length, 1, 'its question still waits')
+  // In the project both work, and an agent still reaches one in another repo by name.
+  const mine = await sessions.say({ from: 'inside-1', cwd: '/app', to: '@user', text: 'Push?', kind: 'question' })
+  await web('say', { project: 'app', re: mine.id.slice(0, 8), text: 'yes' })
+  await web('say', { project: 'app', to: 'planner', text: 'go' })
+  assert.match((await sessions.yap('turn', { session: 'inside-1', cwd: '/app' })).context!, /From the user.*yes[^]*From the user: go/)
+  assert.deepEqual((await sessions.say({ from: 'inside-1', cwd: '/app', to: 'auth-work', text: 'hi' })).to, ['@auth-work'])
+}
+
+// What a page puts in a link is a web address or nothing.
+{
+  const js = 'javascript:alert(1)'
+  const r = rig({ answer: async (verb, b) => (verb === 'chat.pr' ? { number: 1, url: b.url } : verb === 'chats' ? [{ thread: 't', pr: { number: 1, url: js }, run: { url: ` ${js}` } }] : verb === 'sessions' ? [] : { events: [{ n: 1, text: js }], run: { url: 'http://localhost:3000/' }, pr: { number: 1, url: 'data:text/html,x' } }) })
+  const { yap } = await r.on(await r.pair())
+  assert.deepEqual([(await yap.call('chat.pr', { url: js })).url, (await yap.call('chat.pr', { url: 'https://github.com/a/b/pull/1' })).url], ['', 'https://github.com/a/b/pull/1'])
+  const got = await yap.call('chat.read', { thread: 't' })
+  assert.deepEqual([got.run!.url, got.pr!.url, got.events[0].text], ['http://localhost:3000/', '', js], 'words stay as they are')
+  let state: any
+  yap.watch('state', null, d => (state = d))
+  await until('pushed', () => state)
+  assert.deepEqual([state.chats[0].pr.url, state.chats[0].run.url], ['', ''])
+  yap.close()
+}
 
 // The link: only its secret pairs, once, for ten minutes, and never in another browser's name.
 {

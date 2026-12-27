@@ -734,7 +734,8 @@ export class Sessions {
     let asker: Session | undefined
     for (const o of re ? this.all.values() : []) {
       const q = o.unanswered?.find(q => q.id === re || (re!.length >= 8 && q.id.startsWith(re!)))
-      if (!q) continue
+      // The web answers in the project it names and in no other.
+      if (!q || (m.user && o.repo !== repo)) continue
       re = q.id
       asker = o
       o.unanswered = o.unanswered!.filter(x => x !== q)
@@ -757,9 +758,9 @@ export class Sessions {
       const exact = pool.filter(o => o.name === to)
       return exact.length ? exact : pool.filter(o => !to || o.name.startsWith(to) || o.id.startsWith(to))
     }
-    // Everyone means this repo; a named session in another repo is still reachable.
+    // Everyone means this repo; a named session in another repo is still reachable, though not from the web.
     let them = pick(live.filter(o => o.repo === repo))
-    if (!them.length && to && !named) them = pick(live)
+    if (!them.length && to && !named && !m.user) them = pick(live)
     if (!them.length) throw new Error(to ? `no live session @${to}` : 'nobody else is working in this repo')
     if (to && them.length > 1) throw new Error(`@${to} could be ${them.map(o => `@${this.tag(o)}`).join(' or ')}; give more of it`)
     const from = this.label(s, m.user, via)

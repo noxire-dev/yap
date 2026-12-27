@@ -1,4 +1,5 @@
 import type { Human } from './ports'
+import { spawn } from './start'
 
 const WAIT = 120_000
 
@@ -13,7 +14,7 @@ export class Dialog implements Human {
           : ['zenity', '--question', '--title=yap', '--default-cancel', `--timeout=${WAIT / 1000}`, '--text', question]
     let p
     try {
-      p = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, YAP_Q: question }, windowsHide: true, timeout: WAIT + 5000 })
+      p = spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, YAP_Q: question }, windowsHide: true, timeout: WAIT + 5000 })
     } catch {
       throw new Error('this needs a yes on the desktop and there is no dialog here (zenity on Linux); YAP_YOLO=1 on the daemon skips the question')
     }

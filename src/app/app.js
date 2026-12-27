@@ -14,9 +14,24 @@ const s = { data: null, line: 'loading', at: 'now', open: null, one: null, gone:
 const drafts = new Map()
 const wide = matchMedia('(min-width:760px)')
 
+// What signs this page in: `<until>.<id>.<key>`, for the ticket it was opened with. The key signs and is never sent.
+const bytes = text => new TextEncoder().encode(text)
+async function signed(method, path) {
+  const [until, id, key] = (localStorage.getItem('yap') ?? '').split('.')
+  if (!key) return ''
+  const at = Date.now()
+  const mac = await crypto.subtle.sign('HMAC', await crypto.subtle.importKey('raw', bytes(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']), bytes(`${at} ${method} ${path.split('?')[0]}`))
+  return `${until}.${id}.${at}.${btoa(String.fromCharCode(...new Uint8Array(mac))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '')}`
+}
+async function enter(ticket) {
+  const { key } = await fetch('/api/app/enter', { method: 'POST', body: JSON.stringify({ ticket }) }).then(r => r.json()).catch(() => ({}))
+  if (key) localStorage.setItem('yap', key)
+}
+
 async function call(method, path, body) {
   if (demo) return demo.call(method, path, body)
-  const res = await fetch(`/api/${path}`, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body) }).catch(() => {
+  const page = await signed(method, `/api/${path}`)
+  const res = await fetch(`/api/${path}`, { method, headers: { 'x-yap-page': page, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body && JSON.stringify(body) }).catch(() => {
     throw new Error("yap isn't answering.")
   })
   if (res.status === 403) {
@@ -96,9 +111,10 @@ async function readOne() {
   }
 }
 
-function listen() {
+async function listen() {
   if (demo) return demo.listen(refresh, l => ((s.line = l), draw()))
-  const es = new EventSource('/api/stream')
+  // It can carry no header.
+  const es = new EventSource(`/api/stream?page=${await signed('GET', '/api/stream')}`)
   es.onmessage = refresh
   es.onerror = () => {
     es.close()
@@ -260,7 +276,7 @@ function nothing() {
       ? button('Open Rinai', () => act('rinai', () => call('POST', 'app/browse', { url: 'https://rinai.dev' })), { cls: 'main big', icon: 'out', name: 'rinai' })
       : h('div', { class: 'todo' },
           step(projects.length, 'Add a project', 'A folder agents may work in', 'Choose', () => (go('projects'), add())),
-          step(browsers.length, 'Connect a browser', 'To start agents from Rinai', 'Connect', () => (go('browsers'), connect()))))
+          step(browsers.length, 'Connect a browser', 'To start agents from Rinai', 'Connect', () => (go('browsers'), s.busy.has('offer') || connect()))))
 }
 
 // ---- One agent
@@ -458,13 +474,17 @@ function bar(part) {
   return h('div', { class: 'bar' }, i)
 }
 
+// The question is outside this window, and may be behind it.
+const askedBox = () => h('div', { class: 'offer', key: 'asked', role: 'status' }, h('div', null, h('b', null, 'Answer on your screen.'), ' yap asks there before it lets a browser in. No answer in two minutes is a no.'))
+
 function browserList() {
   const { browsers } = s.data
+  const asks = s.busy.has('offer')
   return [
     h('header', { class: 'head', key: 'head' }, h('h1', null, 'Browsers'), (browsers.length > 0 || s.offer) && button('Connect', connect, { icon: 'add', off: !!s.offer, name: 'offer' })),
     lineDown(),
     h('div', { class: 'scroll', key: 'browsers' },
-      s.offer && offerBox(),
+      asks ? askedBox() : s.offer && offerBox(),
       browsers.map(b => h('div', { class: `browser ${b.on ? 'on' : ''}`, key: b.id, 'data-slide': '' }, glyph('browsers'),
         h('div', { class: 'cut' }, h('div', { class: 'name cut', title: b.name }, b.name), h('div', { class: 'sub cut' }, b.on ? 'Connected now' : `Last seen ${ago(b.seen || b.at)}`)),
         twice(`b${b.id}`, 'Remove', 'Remove it?', () => act(`b${b.id}`, async () => {
@@ -472,7 +492,7 @@ function browserList() {
           await refresh()
           say(`${b.name} can no longer reach this computer.`)
         })))),
-      !browsers.length && !s.offer && h('div', { class: 'empty', key: 'empty' }, h('div', null, h('h2', null, 'No browser is connected'), h('p', null, 'Connect one to start agents on this computer from Rinai, and to follow them from anywhere.')), button('Connect a browser', connect, { cls: 'main big', name: 'offer' })),
+      !browsers.length && !s.offer && !asks && h('div', { class: 'empty', key: 'empty' }, h('div', null, h('h2', null, 'No browser is connected'), h('p', null, 'Connect one to start agents on this computer from Rinai, and to follow them from anywhere.')), button('Connect a browser', connect, { cls: 'main big', name: 'offer' })),
       browsers.length > 0 && h('p', { class: 'aside', key: 'who' }, 'A connected browser can start agents in your projects and talk to them.')),
   ]
 }
@@ -555,9 +575,15 @@ function draw() {
 // ---- Start
 
 {
+  const asked = new URLSearchParams(location.hash.slice(1))
+  s.wanted = asked.get('open')
+  if (asked.get('ticket')) {
+    // Out of the address before anything else: it is nobody's to copy.
+    history.replaceState(null, '', location.pathname + location.search)
+    await enter(asked.get('ticket'))
+  }
   const [at, a, b] = decodeURIComponent(location.hash.slice(1)).split('/')
-  if (at.startsWith('open=')) s.wanted = at.slice(5)
-  else if (PLACES.some(p => p[0] === at)) {
+  if (PLACES.some(p => p[0] === at)) {
     s.at = at
     if (at === 'now' && a && b) s.open = { kind: a, id: b }
     if (at === 'projects' && a) s.open = { id: Number(a) }
@@ -572,12 +598,15 @@ refresh().then(() => {
 listen()
 setInterval(draw, 30_000)
 wide.addEventListener('change', () => (refresh(), draw()))
-addEventListener('click', e => {
+function follow(e) {
   const a = e.target.closest?.('a[href^=http]')
   if (!a) return
   e.preventDefault()
   act('browse', () => call('POST', 'app/browse', { url: a.href }))
-})
+}
+addEventListener('click', follow)
+// The middle button too: on its own it opens the link in this window's profile.
+addEventListener('auxclick', e => e.button === 1 && follow(e))
 addEventListener('keydown', e => {
   if (e.key !== 'Escape') return
   if (s.toast) s.toast = null

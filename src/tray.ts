@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { dir, home, version } from './env'
+import { spawn, spawnSync, which } from './start'
 import { type Login, login, outdated } from './startup'
 
 // yap's icon by the clock (tray/yap.cs), built on this computer: Windows carries the compiler.
@@ -43,7 +44,7 @@ export function build(): boolean {
   const stampFile = join(bin, 'yap.stamp')
   mkdirSync(bin, { recursive: true })
   // The bun on the PATH, not this process's: a package manager's has the version in its path, gone at the next upgrade.
-  writeFileSync(join(bin, 'yap.txt'), [Bun.which('bun') ?? process.execPath, join(dir, 'src', 'cli.ts'), join(dir, 'assets')].join('\r\n'))
+  writeFileSync(join(bin, 'yap.txt'), [which('bun') ?? process.execPath, join(dir, 'src', 'cli.ts'), join(dir, 'assets')].join('\r\n'))
   if (existsSync(exe) && existsSync(stampFile) && readFileSync(stampFile, 'utf8') === stamp) return false
   if (!existsSync(CSC)) throw new Error(`the icon needs the .NET Framework 4 that comes with Windows, and ${CSC} is not there`)
   const fresh = join(bin, `yap.${process.pid}.exe`)
@@ -51,7 +52,7 @@ export function build(): boolean {
   try {
     writeFileSync(info, about(version))
     const refs = ['System.dll', 'System.Drawing.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll'].map(r => `/r:${r}`)
-    const r = Bun.spawnSync([CSC, '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001', `/out:${fresh}`, `/win32icon:${ico}`, `/win32manifest:${from('yap.manifest')}`, ...refs, from('yap.cs'), info], { windowsHide: true })
+    const r = spawnSync([CSC, '/nologo', '/target:winexe', '/platform:x64', '/optimize+', '/warnaserror+', '/codepage:65001', `/out:${fresh}`, `/win32icon:${ico}`, `/win32manifest:${from('yap.manifest')}`, ...refs, from('yap.cs'), info], { windowsHide: true })
     if (r.exitCode !== 0) throw new Error(`the icon did not build: ${r.stdout.toString().trim().slice(0, 2000)}`)
     if (existsSync(exe)) renameSync(exe, join(bin, `yap.old-${Date.now()}.exe`))
     renameSync(fresh, exe)
@@ -78,7 +79,8 @@ export async function tray(): Promise<'started' | 'already' | 'renewed'> {
   if (on && !rebuilt) return 'already'
   if (on) leave()
   // Not windowsHide: Windows would keep its first window hidden too, and that is the question Quit asks.
-  Bun.spawn([exe, 'tray'], { detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: own() }).unref()
+  // From home: the folder this was typed in is not the icon's, and Windows would look there for programs.
+  spawn([exe, 'tray'], { cwd: home, detached: true, stdio: ['ignore', 'ignore', 'ignore'], env: own() }).unref()
   for (let i = 0; i < 100; i++) {
     if (trayOn()) return on ? 'renewed' : 'started'
     await Bun.sleep(100)
@@ -89,7 +91,7 @@ export async function tray(): Promise<'started' | 'already' | 'renewed'> {
 /** Takes the icon away and leaves yap running. True when there was one. */
 export function leave() {
   if (!trayOn()) return false
-  if (Bun.spawnSync([exe, 'quit'], { windowsHide: true }).exitCode !== 0) throw new Error('the icon did not go away; end yap in Task Manager')
+  if (spawnSync([exe, 'quit'], { windowsHide: true }).exitCode !== 0) throw new Error('the icon did not go away; end yap in Task Manager')
   return true
 }
 

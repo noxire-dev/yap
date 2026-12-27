@@ -1,3 +1,5 @@
+import { spawnSync } from './start'
+
 /** What runs when the person logs in. The registry at the edge; a fake in the check. */
 export interface Login {
   /** The command that runs, null when none does. */
@@ -7,7 +9,7 @@ export interface Login {
 }
 
 const KEY = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'
-const reg = (...args: string[]) => Bun.spawnSync(['reg', ...args], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
+const reg = (...args: string[]) => spawnSync(['reg', ...args], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
 const read = () => {
   const r = reg('query', KEY, '/v', 'yap')
   return r.exitCode === 0 ? (/REG_(?:EXPAND_)?SZ\s+(.*)/.exec(r.stdout.toString())?.[1].trim() ?? '') : null

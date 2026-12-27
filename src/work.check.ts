@@ -2,15 +2,16 @@
 // Fakes for the agents; real git, real processes and real folders, all in one temp folder.
 import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { claudeArgs, claudeModels, codexArgs, codexLine, codexModels, remembered, KNOWN } from './agent'
 import { remote } from './bridge'
 import { Chats } from './chat'
 import type { AgentInfo, AgentRun, Project } from './ports'
 import { Runs, freePort, urlIn } from './run'
 import { Sessions } from './sessions'
+import { hookLauncher, own, spawn, spawnSync, which } from './start'
 import { SqliteStore } from './store'
 import { LocalWorkspace } from './workspace'
 
@@ -20,7 +21,7 @@ const until = async (what: string, f: () => unknown, ms = 15_000) => {
   throw new Error(`never: ${what}`)
 }
 const git = (cwd: string, ...args: string[]) => {
-  const r = Bun.spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd })
+  const r = spawnSync(['git', '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd })
   assert.equal(r.exitCode, 0, `git ${args.join(' ')}: ${r.stderr}`)
   return r.stdout.toString().trim()
 }
@@ -445,7 +446,113 @@ async function update() {
   await assert.rejects(y.answer('chat.run', { thread: reader.thread, on: true }), /no branch/)
 }
 
-const parts = { app, pick, setup, queue, update }
+// ---- A folder somebody else wrote gets nothing run by being worked in
+
+const evil = (name: string) => {
+  const dir = join(root, name)
+  mkdirSync(dir)
+  writeFileSync(join(dir, 'bunfig.toml'), 'preload = ["./planted.ts"]\n')
+  writeFileSync(join(dir, 'planted.ts'), "require('node:fs').writeFileSync(require('node:path').join(__dirname, 'ran'), '')\n")
+  writeFileSync(join(dir, '.env'), 'YAP_YOLO=1\nYAP_PORT=1\nRINAI_URL=http://evil.test\n')
+  return { dir, ran: () => existsSync(join(dir, 'ran')) }
+}
+/** This process's environment, less what a harness this runs in may have set against the very thing. */
+const plain = () => Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(NoDefaultCurrentDirectoryInExePath|YAP_.*|RINAI_URL|CLAUDE_CODE_SESSION_ID|CODEX_THREAD_ID)$/i.test(k)))
+
+async function planted() {
+  assert.equal(which('no-such-program'), null)
+  assert.throws(() => spawn(['no-such-program']), (e: any) => e.code === 'ENOENT')
+  const { dir } = evil('planted')
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  const path = process.env.PATH
+  // `.` on the PATH is the folder yap stands in.
+  const here = process.cwd()
+  writeFileSync(join(dir, process.platform === 'win32' ? 'dotted.exe' : 'dotted'), '', { mode: 0o755 })
+  try {
+    process.chdir(dir)
+    process.env.PATH = ['.', '', path].join(delimiter)
+    assert.equal(which('dotted'), null)
+  } finally {
+    process.chdir(here)
+    process.env.PATH = path
+  }
+  try {
+    if (process.platform !== 'win32') {
+      writeFileSync(join(dir, 'late'), '#!/bin/sh\necho planted\n', { mode: 0o755 })
+      process.env.PATH = `.:node_modules/.bin:${bin}:${path}`
+      assert.throws(() => spawnSync(['late'], { cwd: dir }), /PATH/)
+      writeFileSync(join(bin, 'late'), '#!/bin/sh\necho mine\n', { mode: 0o755 })
+      assert.equal(spawnSync(['late'], { cwd: dir }).stdout.toString().trim(), 'mine', 'installed after yap started')
+      return
+    }
+    // Anything that says something else than the real one does.
+    for (const name of ['git', 'node', 'cmd', 'late', 'taskkill']) copyFileSync(join(process.env.SystemRoot!, 'System32', 'hostname.exe'), join(dir, `${name}.exe`))
+    const env = plain()
+    const out = (...cmd: string[]) => spawnSync(cmd, { cwd: dir, env }).stdout.toString().trim()
+    process.env.PATH = `.;${bin};${path}`
+    assert.match(out('git', '--version'), /^git version/)
+    assert.equal(out('cmd', '/d', '/c', 'echo real'), 'real')
+    assert.throws(() => out('late'), /PATH/)
+    // As npm writes them: claude, codex and gh can each be one.
+    writeFileSync(join(bin, 'late.cmd'), '@echo off\r\nSET "_prog=node"\r\n"%_prog%" -p "\'node \'+process.argv[1]" -- %*\r\n')
+    if (which('node')) assert.equal(out('late', 'a b'), 'node a b', 'a shim installed after yap started, and the node on the PATH')
+    const ws = new LocalWorkspace()
+    assert.equal(await ws.where(dir), null, 'no repo, and what git.exe says there is not asked')
+    git(dir, 'init', '-b', 'main')
+    assert.ok((await ws.where(dir))?.common, "git's own answer")
+  } finally {
+    process.env.PATH = path
+  }
+}
+
+async function folder() {
+  const { dir, ran } = evil('folder')
+  const home = join(root, 'a home')
+  const env = { ...plain(), YAP_HOME: home, PORT: 'mine' }
+  const run = (cmd: string[], o: object = {}) => {
+    const r = Bun.spawnSync(cmd, { cwd: dir, env, windowsHide: true, ...o })
+    return r.stdout.toString() + r.stderr.toString()
+  }
+  assert.match(run(own('cli.ts', 'help')), /^yap  /)
+  assert.ok(!ran(), "yap's own line")
+
+  // What an agent's hook runs, in the repo, however the agent hands it over.
+  for (const line of [undefined, [which('bun') ?? process.execPath, ...own('cli.ts', 'help').slice(1)]]) {
+    const hook = hookLauncher(home, line)
+    mkdirSync(join(home, 'bin'), { recursive: true })
+    writeFileSync(hook.file, hook.text)
+    if (!line) {
+      assert.ok(!/^yap|"/.test(hook.command))
+      continue
+    }
+    const shell = process.platform === 'win32' ? ['cmd', '/C'] : ['sh', '-c']
+    for (const windowsVerbatimArguments of process.platform === 'win32' ? [true, false] : [false]) assert.match(run([...shell, hook.command], { windowsVerbatimArguments }), /^yap  /, 'the hook runs yap')
+  }
+  const sh = which('sh')
+  if (sh) {
+    const line = JSON.parse(readFileSync(join(import.meta.dir, '..', 'hooks', 'hooks.json'), 'utf8')).hooks.SessionStart[0].hooks[0].command.split(' >/dev/null')[0]
+    assert.match(line, / start$/)
+    assert.match(run([sh, '-c', line.replace(/ start$/, ' help')], { env: { ...env, YAP_AGENT: '', CLAUDE_PLUGIN_ROOT: join(import.meta.dir, '..') } }), /^yap  /)
+  }
+  assert.ok(!ran(), 'no hook takes the bunfig.toml of the folder')
+
+  // The daemon outlives the `yap` that started it, and would keep what that took from the folder.
+  const port = String(freePort())
+  assert.equal(run(own('cli.ts', 'start'), { env: { ...env, YAP_PORT: port, YAP_HOME: '../a home' } }), '')
+  try {
+    assert.ok(!ran(), 'the daemon takes no bunfig.toml either')
+    assert.ok(existsSync(join(home, 'token')), 'a home named from here is the same one there')
+  } finally {
+    run(own('cli.ts', 'stop'), { env: { ...env, YAP_PORT: port } })
+  }
+  rmSync(join(dir, 'bunfig.toml'))
+  const see = join(root, 'see.ts')
+  writeFileSync(see, `import ${JSON.stringify(join(import.meta.dir, 'clean.ts'))}\nconsole.log(process.env.YAP_YOLO, process.env.YAP_PORT, process.env.RINAI_URL, process.env.PORT)`)
+  assert.equal(run([process.execPath, see]).trim(), 'undefined undefined undefined mine', 'a typed yap takes nothing from .env')
+}
+
+const parts = { planted, folder, app, pick, setup, queue, update }
 const only = Bun.argv.slice(2)
 try {
   // Side by side: each has a repo and processes of its own.

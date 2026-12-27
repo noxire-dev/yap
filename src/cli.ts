@@ -1,13 +1,15 @@
 #!/usr/bin/env bun
-import { spawn } from 'node:child_process'
+import './clean' // first: what the others read is right after it
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { SETTINGS, type Settings, build, dir, home, setSettings, settings, url, version } from './env'
+import { SETTINGS, type Settings, build, dir, home, port, setSettings, settings, url, version } from './env'
 import { STALE, ago } from './sessions'
+import { hookLauncher, kept, own, spawn, spawnSync, which } from './start'
 import { login } from './startup'
 import { build as buildTray, busy, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
-import { openWindow } from './window'
+import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
 
 const USAGE = `yap                 open the board (starts the daemon if it isn't running)
@@ -62,21 +64,35 @@ yap help            this list; yap <command> --help, the lines about one command
 const me = process.env.YAP_SESSION || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID
 
 // Written by the daemon on its first start; read on every call, so a fresh daemon's token is picked up.
-const auth = (): Record<string, string> => {
+const token = () => {
   try {
-    return { 'x-yap-token': readFileSync(join(home, 'token'), 'utf8').trim() }
+    return readFileSync(join(home, 'token'), 'utf8').trim()
   } catch {
-    return {}
+    return ''
   }
 }
 
+class NotYap extends Error {}
+/** With yap down any program can answer on its port, and the token would be good again once yap is back: whoever answers shows first that it has it too. */
+async function known(signal?: AbortSignal | null): Promise<Record<string, string>> {
+  const mine = token()
+  if (!mine) return {}
+  const nonce = randomBytes(32).toString('hex')
+  const r = await fetch(`${url}/api/proof/${nonce}`, { signal: signal ?? undefined, redirect: 'error' })
+  const said: any = await r.json().catch(() => null)
+  if (said?.proof !== proof(mine, port, nonce)) throw new NotYap(`what answers on ${url} can't show that it is your yap, so nothing was sent to it. A yap from before this check: end it with Quit on its icon, or restart the computer. Another program: set YAP_PORT`)
+  return { 'x-yap-token': mine }
+}
+/** Every request of this command to the daemon. */
+const ask = async (path: string, init: RequestInit = {}) => fetch(url + path, { ...init, headers: { ...(await known(init.signal)), ...(init.headers as Record<string, string>) } })
+
 class HttpClient implements Client {
   async get<T>(path: string) {
-    return this.read(await fetch(url + path, { headers: auth() })) as Promise<T>
+    return this.read(await ask(path)) as Promise<T>
   }
 
   async send(method: 'POST' | 'PATCH' | 'DELETE', path: string, body: object = {}) {
-    return this.read(await fetch(url + path, { method, headers: { 'content-type': 'application/json', ...auth() }, body: JSON.stringify(body) }))
+    return this.read(await ask(path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }))
   }
 
   private async read(res: Response) {
@@ -91,7 +107,7 @@ class HttpClient implements Client {
     void (async () => {
       for (;;) {
         try {
-          const res = await fetch(`${url}/api/stream`, { headers: auth() })
+          const res = await ask('/api/stream')
           down(false)
           for await (const _ of res.body!) ping()
         } catch {
@@ -105,14 +121,17 @@ class HttpClient implements Client {
 
 const api = new HttpClient()
 const running = () =>
-  fetch(`${url}/api/state`, { signal: AbortSignal.timeout(500), headers: auth() }).then(
+  ask('/api/state', { signal: AbortSignal.timeout(500) }).then(
     async r => {
       if (r.ok) return r.json().catch(() => null) as Promise<State | null>
       // 403 is a yap daemon whose token this client can't read; anything else on the port isn't yap.
       if (r.status === 403) throw new Error('the daemon refused the request: ~/.yap/token is missing or stale')
       throw new Error(`something that isn't yap answers on ${url}; set YAP_PORT`)
     },
-    () => null,
+    e => {
+      if (e instanceof NotYap) throw e
+      return null
+    },
   )
 
 async function daemon() {
@@ -128,7 +147,8 @@ async function daemon() {
   }
   mkdirSync(home, { recursive: true })
   const log = openSync(join(home, 'daemon.log'), 'a')
-  spawn(process.execPath, [join(import.meta.dir, 'server.ts')], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
+  // From home: it lives on after the folder this was typed in, and takes nothing from it.
+  spawn(own('server.ts'), { cwd: home, detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
   for (let i = 0; i < 50; i++) {
     if (await running()) return
     await Bun.sleep(100)
@@ -211,8 +231,11 @@ async function board() {
 async function herdr(what: string | undefined, placement: 'popup' | 'tab') {
   const bin = process.env.HERDR_BIN_PATH || 'herdr'
   const cwd = target()
-  const toast = (title: string, body: string) =>
-    spawn(bin, ['notification', 'show', title, '--body', body], { stdio: 'ignore', windowsHide: true })
+  const toast = (title: string, body: string) => {
+    try {
+      spawn([bin, 'notification', 'show', title, '--body', body], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true })
+    } catch {} // no Herdr to show it
+  }
   try {
     if (what === 'go') {
       const p = await here()
@@ -225,7 +248,7 @@ async function herdr(what: string | undefined, placement: 'popup' | 'tab') {
     await daemon()
     const args = ['plugin', 'pane', 'open', '--plugin', 'yap', '--entrypoint', 'board', '--placement', placement, '--env', `YAP_CWD=${cwd}`, '--focus']
     if (what === 'new') args.push('--env', 'YAP_OPEN=new')
-    const r = Bun.spawnSync([bin, ...args], { windowsHide: true })
+    const r = spawnSync([bin, ...args], { windowsHide: true })
     if (r.exitCode !== 0) throw new Error(r.stderr.toString().trim() || `herdr exited ${r.exitCode}`)
   } catch (e: any) {
     // An action has no terminal to print to; a toast is the only place an error can be seen.
@@ -245,8 +268,8 @@ async function here(init = false) {
  * command); Codex and Cursor get `yap mcp`. Each runs on its own sign-in and plan; yap never sees either.
  */
 function setup() {
-  const has = (bin: string) => !!Bun.which(bin)
-  const run = (...cmd: string[]) => Bun.spawnSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'] })
+  const has = (bin: string) => !!which(bin)
+  const run = (...cmd: string[]) => spawnSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'] })
   const out: string[] = []
 
   const removed = unhook()
@@ -259,7 +282,8 @@ function setup() {
   }
   if (removed) out.push(`Claude Code: took out ${removed} hooks an older yap put in your settings (backup: settings.json.bak-yap).`)
 
-  // Codex's hooks speak Claude Code's format: the same adapter, through `yap hook`, which runs where sh doesn't.
+  // Codex's hooks speak Claude Code's format: the same adapter, through `yap hook`, which runs where sh doesn't. By
+  // its full path: a hook runs in the repo, where a `yap` or a bunfig.toml may be somebody else's.
   const codex = join(homedir(), '.codex', 'hooks.json')
   if (!has('codex')) out.push('Codex: not installed.')
   else {
@@ -270,9 +294,11 @@ function setup() {
       cfg = null
     }
     if (!cfg) out.push(`Codex: ${codex} isn't plain JSON, so it is left alone.`)
-    else if (JSON.stringify(cfg).includes('yap hook ')) out.push("Codex: yap's hooks are already in.")
     else {
-      const on = (event: string, ev: string, o: object = {}) => ({ ...o, hooks: [{ type: 'command', command: `yap hook ${ev} codex`, timeout: event === 'SessionEnd' ? 3 : 10 }] })
+      const hook = hookLauncher(home)
+      mkdirSync(join(home, 'bin'), { recursive: true })
+      writeFileSync(hook.file, hook.text)
+      const on = (event: string, ev: string, o: object = {}) => ({ ...o, hooks: [{ type: 'command', command: `${hook.command} ${ev} codex`, timeout: event === 'SessionEnd' ? 3 : 10 }] })
       const ours: Record<string, object> = {
         SessionStart: on('SessionStart', 'start'),
         UserPromptSubmit: on('UserPromptSubmit', 'prompt'),
@@ -282,13 +308,20 @@ function setup() {
         SessionEnd: on('SessionEnd', 'end'),
       }
       const hooks = { ...cfg.hooks }
-      for (const [event, entry] of Object.entries(ours)) hooks[event] = [...(hooks[event] ?? []), entry]
-      mkdirSync(join(homedir(), '.codex'), { recursive: true })
-      writeFileSync(codex, JSON.stringify({ ...cfg, hooks }, null, 2) + '\n')
-      out.push(`Codex: added yap's hooks to ${codex}. Codex runs a hook only once you trust it: open \`codex\`, type /hooks and trust the six yap ones.`)
+      // What an older yap put there goes: it looked `yap` up by name.
+      const old = (g: unknown) => /"command":"yap hook \w+ codex"/.test(JSON.stringify(g))
+      for (const [event, entry] of Object.entries(ours)) hooks[event] = [...(hooks[event] ?? []).filter(g => !old(g) && JSON.stringify(g) !== JSON.stringify(entry)), entry]
+      if (JSON.stringify(hooks) === JSON.stringify(cfg.hooks)) out.push("Codex: yap's hooks are already in.")
+      else {
+        mkdirSync(join(homedir(), '.codex'), { recursive: true })
+        writeFileSync(codex, JSON.stringify({ ...cfg, hooks }, null, 2) + '\n')
+        out.push(`Codex: added yap's hooks to ${codex}. Codex runs a hook only once you trust it: open \`codex\`, type /hooks and trust the six yap ones.`)
+      }
     }
   }
 
+  const [command, ...args] = kept('cli.ts', 'mcp')
+  const now = JSON.stringify({ command, args })
   const cursor = join(homedir(), '.cursor')
   if (!existsSync(cursor)) out.push('Cursor: not installed.')
   else {
@@ -299,13 +332,16 @@ function setup() {
     } catch {
       cfg = null
     }
-    if (!cfg) out.push(`Cursor: ${file} isn't plain JSON, so it is left alone. Add "yap": {"command": "yap", "args": ["mcp"]} under mcpServers.`)
-    else if (cfg.mcpServers?.yap) out.push('Cursor: yap is already in its MCP servers.')
+    const had = JSON.stringify(cfg?.mcpServers?.yap)
+    if (!cfg) out.push(`Cursor: ${file} isn't plain JSON, so it is left alone. Add "yap": ${now} under mcpServers.`)
+    // One that looks `yap` up by name is an older yap's; one with Bun's flags is ours, from where yap was then. Any other is the person's own.
+    else if (had && (had === now || !(had === '{"command":"yap","args":["mcp"]}' || had.includes('--no-env-file')))) out.push('Cursor: yap is already in its MCP servers.')
     else {
-      writeFileSync(file, JSON.stringify({ ...cfg, mcpServers: { ...cfg.mcpServers, yap: { command: 'yap', args: ['mcp'] } } }, null, 2) + '\n')
+      writeFileSync(file, JSON.stringify({ ...cfg, mcpServers: { ...cfg.mcpServers, yap: { command, args } } }, null, 2) + '\n')
       out.push(`Cursor: added yap to ${file}.`)
     }
   }
+  out.push(`Another agent that takes MCP servers: ${now}`)
   out.push('', "Each agent runs on your own plan: sign in inside it if you haven't (`claude`, `codex login`). yap never sees the sign-in.")
   return out.join('\n')
 }
@@ -327,7 +363,7 @@ async function hook(event: string, codex: boolean) {
       ack = readFileSync(cursor, 'utf8').trim()
     } catch {}
     const q = new URLSearchParams({ ...(ack ? { ack } : {}), ...(me ? { session: me } : {}), ...(codex ? { for: 'codex' } : {}), ...(process.env.HC_TERMINAL_ID ? { terminal: process.env.HC_TERMINAL_ID } : {}) })
-    const res = await fetch(`${url}/api/hook/${event}?${q}`, { method: 'POST', headers: { 'content-type': 'application/json', ...auth() }, body: input, signal: AbortSignal.timeout(2000) })
+    const res = await ask(`/api/hook/${event}?${q}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: input, signal: AbortSignal.timeout(2000) })
     const body = await res.text()
     if (!res.ok) return
     if (body !== '{}') process.stdout.write(body)
@@ -369,7 +405,7 @@ async function mcp() {
   const { YapLocal } = await import('../sdk/local')
   const { rpc } = await import('./mcp')
   await daemon()
-  const yap = await YapLocal.connect()
+  const yap = await YapLocal.connect({ fetcher: async (to, init) => (await known(init.signal), fetch(to, init)) })
   // A session the hooks or a harness already report for (YAP_SESSION) is theirs to join and leave.
   const session = yap.session(me || `mcp-${crypto.randomUUID().slice(0, 8)}`, target())
   const out = (m: unknown) => m && process.stdout.write(JSON.stringify(m) + '\n')
@@ -401,7 +437,11 @@ try {
     if (!lines.length) throw new Error(`no command ${cmd}; \`yap help\` lists them`)
     console.log(lines.join('\n'))
   }
-  else if (cmd === 'serve') await import('./server')
+  else if (cmd === 'serve') {
+    mkdirSync(home, { recursive: true })
+    process.chdir(home)
+    await import('./server')
+  }
   else if (cmd === 'start') {
     await daemon()
     // From the icon: a newer yap.exe is made ready for its next start. From an older yap's login entry: the icon takes over.
@@ -530,12 +570,14 @@ try {
     const at = rest.indexOf('--skills')
     const skills = at >= 0 ? rest.splice(at, 2)[1]?.split(',') : undefined
     if (at >= 0 && !skills?.[0]) throw new Error('yap spawn --skills <name,name> <text>: an installed plugin (ponytail) or a skill in ~/.claude/skills')
-    const codex = rest[0] === '--codex' ? !!rest.shift() : !skills && !Bun.which('claude') && !!Bun.which('codex')
+    const codex = rest[0] === '--codex' ? !!rest.shift() : !skills && !which('claude') && !!which('codex')
     const r = await api.send('POST', '/yap/spawn', { session: me, cwd: target(), text: rest.join(' '), agent: codex ? 'codex' : undefined, skills })
     console.log(`started @${r.id} in the background. It is a peer: \`yap say '@${r.id}'\` reaches it. Its last word comes ${me ? 'to this session when it finishes' : 'back in `yap spawns`'}.`)
   } else if (cmd === 'pair') {
     await daemon()
-    const { link, code, until } = await api.send('POST', '/api/browsers/offer', { relay: rest[0], page: rest[1] })
+    // Said once it is clear that yap waits for the person and not for the relay.
+    const waits = setTimeout(() => console.error('yap asks on your screen whether to let a browser in. Answer there, within two minutes.'), 1500)
+    const { link, open, code, until } = await api.send('POST', '/api/browsers/offer', { relay: rest[0], page: rest[1] }).finally(() => clearTimeout(waits))
     let up = false
     let relay = ''
     for (let i = 0; i < 50 && !up; i++) {
@@ -547,7 +589,7 @@ try {
     const atLogin = !process.env.YAP_HOME && !!login()?.set(loginCommand())
     if (atLogin) await tray()
     // Only for a person at a terminal: a script or an agent that pairs gets the link to pass on.
-    if (link && process.stdout.isTTY) Bun.spawn(process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', link] : [process.platform === 'darwin' ? 'open' : 'xdg-open', link], { stdio: ['ignore', 'ignore', 'ignore'] }).unref()
+    if (open && process.stdout.isTTY) browse(open)
     console.log(
       `${up ? `connected to ${relay}` : `paired with ${relay}, but the line is not up yet; \`yap bridge\` says when it is`}.\n\n` +
         `${link ? `Open this in the browser you want to use before ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}; it works once:\n\n  ${link}\n\nOr enter the code there` : 'Enter this code where you connect, within ten minutes; it works once'}:\n\n  ${code}\n\n` +

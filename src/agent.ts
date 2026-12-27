@@ -5,6 +5,7 @@ import { GH_ENV } from './board'
 import { childEnv } from './env'
 import type { Agent, AgentInfo, AgentRun, AgentRunner } from './ports'
 import { killTree } from './run'
+import { spawn, which } from './start'
 
 /** Stopping an agent ends what it started too: a shell it left behind would hold its worktree. */
 function leash(p: Bun.Subprocess, signal?: AbortSignal) {
@@ -46,7 +47,7 @@ export function codexModels(catalog: any, mine?: string): AgentInfo {
 /** What a program prints, or '' when it fails or takes too long. */
 async function says(cmd: string[], input = '') {
   try {
-    const p = Bun.spawn(cmd, { cwd: tmpdir(), stdin: new Blob([input]), stdout: 'pipe', stderr: 'ignore', windowsHide: true, env: { ...childEnv(), ...auth(), ...codexAuth(), YAP_AGENT: '1' } })
+    const p = spawn(cmd, { cwd: tmpdir(), stdin: new Blob([input]), stdout: 'pipe', stderr: 'ignore', windowsHide: true, env: { ...childEnv(), ...auth(), ...codexAuth(), YAP_AGENT: '1' } })
     leash(p, AbortSignal.timeout(15_000))
     return await new Response(p.stdout).text()
   } catch {
@@ -64,12 +65,12 @@ const parsed = (text: string) => {
 /** The agents installed here, with the models they say they have. No turn is run and nothing is spent. */
 export async function findAgents(): Promise<AgentInfo[]> {
   const found = await Promise.all([
-    Bun.which('claude') &&
+    which('claude') &&
       says(
         ['claude', '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--setting-sources', '', '--tools', ''],
         '{"type":"control_request","request_id":"yap","request":{"subtype":"initialize"}}\n',
       ).then(out => claudeModels(out.split('\n').map(parsed).find(m => m?.type === 'control_response')?.response?.response)),
-    Bun.which('codex') && says(['codex', 'debug', 'models']).then(out => codexModels(parsed(out), codexConfig().model)),
+    which('codex') && says(['codex', 'debug', 'models']).then(out => codexModels(parsed(out), codexConfig().model)),
   ])
   return found.filter(a => !!a)
 }
@@ -165,7 +166,7 @@ export class CodexCli implements AgentRunner {
     try {
       const yap = Object.fromEntries(['YAP_HOME', 'YAP_PORT'].filter(k => process.env[k]).map(k => [k, process.env[k]!]))
       const args = ['codex', 'exec', '-s', 'workspace-write', '--skip-git-repo-check', '--ephemeral', '--color', 'never', '-o', last, '-']
-      const p = Bun.spawn(args, { cwd, stdin: 'pipe', stdout: 'ignore', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...codexAuth(), ...yap, ...(peer ? { YAP_SESSION: peer } : {}) } })
+      const p = spawn(args, { cwd, stdin: 'pipe', stdout: 'ignore', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...codexAuth(), ...yap, ...(peer ? { YAP_SESSION: peer } : {}) } })
       leash(p, signal)
       p.stdin.write(prompt)
       p.stdin.end()
@@ -187,7 +188,7 @@ export class CodexCli implements AgentRunner {
 
   private async chat(o: AgentRun, chat: NonNullable<AgentRun['chat']>): Promise<{ ok: boolean; text: string }> {
     const temp = o.tmp ? { TMP: o.tmp, TEMP: o.tmp, TMPDIR: o.tmp } : {}
-    const p = Bun.spawn(codexArgs(o, codexConfig()), { cwd: o.cwd, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...codexAuth(), ...temp, YAP_AGENT: '1' } })
+    const p = spawn(codexArgs(o, codexConfig()), { cwd: o.cwd, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...codexAuth(), ...temp, YAP_AGENT: '1' } })
     leash(p, o.signal)
     // Codex has no flag for instructions, so they lead every message: what a turn may do changes between turns.
     p.stdin.write(`${chat.system}\n\n---\n\nThe user's message:\n\n${o.prompt}`)
@@ -240,7 +241,7 @@ export class ClaudeCli implements AgentRunner {
     const yap = peer ? Object.fromEntries(['YAP_HOME', 'YAP_PORT'].filter(k => process.env[k]).map(k => [k, process.env[k]!])) : { YAP_AGENT: '1' }
     // A board run's server is gh: a gh signed in by environment needs that environment. The run has no shell to read it.
     const gh = o.only ? Object.fromEntries(GH_ENV.filter(k => process.env[k]).map(k => [k, process.env[k]!])) : {}
-    const p = Bun.spawn(args, { cwd, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...auth(), ...yap, ...gh } })
+    const p = spawn(args, { cwd, stdin: 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, env: { ...childEnv(), ...auth(), ...yap, ...gh } })
     leash(p, signal)
     if (lean?.tmp) void p.exited.then(() => rmSync(lean.tmp!, { recursive: true, force: true }))
     p.stdin.write(prompt)

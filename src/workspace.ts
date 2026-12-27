@@ -13,10 +13,11 @@ const real = (p: string) => {
 import { type Gh, spawnGh } from './board'
 import { childEnv } from './env'
 import type { Change, Ran, Workspace } from './ports'
+import { spawn, spawnSync } from './start'
 
 // windowsHide: the daemon has no console, so without it every child would open a visible one.
 async function sh(cmd: string[], cwd: string, env?: Record<string, string>, signal?: AbortSignal): Promise<Ran & { code: number; out: string }> {
-  const p = Bun.spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', windowsHide: true, signal, ...(env ? { env: { ...process.env, ...env } } : {}) })
+  const p = spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', windowsHide: true, signal, ...(env ? { env: { ...process.env, ...env } } : {}) })
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
   return { ok: code === 0, log: (out + err).trim(), code, out }
 }
@@ -79,7 +80,7 @@ export class LocalWorkspace implements Workspace {
 
   async changed(top: string) {
     // Not through sh(): its trim would eat the leading space of the first entry's status.
-    const p = Bun.spawn(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: top, stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true })
+    const p = spawn(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: top, stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true })
     const text = await new Response(p.stdout).text()
     if ((await p.exited) !== 0) return []
     const out: { path: string; mtime: number }[] = []
@@ -336,7 +337,7 @@ export class LocalWorkspace implements Workspace {
     const win = process.platform === 'win32'
     // cmd parses its own command line: hand it over verbatim, wrapped in the quotes /s strips, or Bun's escaping
     // of inner quotes (\") mangles the command and a failing gate can exit 0.
-    const p = Bun.spawn(win ? ['cmd', '/d', '/s', '/c', `"${command}"`] : ['sh', '-c', command], {
+    const p = spawn(win ? ['cmd', '/d', '/s', '/c', `"${command}"`] : ['sh', '-c', command], {
       cwd: dir,
       stdout: 'pipe',
       stderr: 'pipe',
@@ -354,7 +355,7 @@ export class LocalWorkspace implements Workspace {
     const out = Promise.all([pump(p.stdout), pump(p.stderr)]).then(() => true)
     const timer = setTimeout(() => {
       // ponytail: POSIX kills the shell only; a process group needs a detached spawn if gates leak there too.
-      if (win) Bun.spawnSync(['taskkill', '/T', '/F', '/PID', String(p.pid)], { windowsHide: true })
+      if (win) spawnSync(['taskkill', '/T', '/F', '/PID', String(p.pid)], { windowsHide: true })
       else p.kill('SIGKILL')
     }, GATE_TIMEOUT)
     const code = await p.exited

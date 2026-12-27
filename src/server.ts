@@ -13,9 +13,10 @@ import { Links, remote } from './bridge'
 import { Chats } from './chat'
 import { Dialog } from './dialog'
 import { AnyPanes, Herdr, HerdrCore } from './herdr'
+import { own, spawn } from './start'
 import { login } from './startup'
 import { loginCommand, trayOn } from './tray'
-import { Desk, Doors, browse, computer, page, pickFolder, reveal } from './window'
+import { Desk, Doors, browse, computer, ours, page, pickFolder, proof, reveal } from './window'
 import { LocalWorkspace } from './workspace'
 
 mkdirSync(home, { recursive: true })
@@ -76,6 +77,7 @@ const browsers = new Links({
   },
   store,
   answer: answerRemote,
+  vouch: q => vouch(q),
   name: computer(),
   on: fn => (chats as { on?: (fn: (thread: string) => void) => unknown }).on?.(fn),
   changed,
@@ -100,8 +102,10 @@ function foreign(req: Request) {
 const tokenFile = join(home, 'token')
 if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(24).toString('hex'), { mode: 0o600 })
 const token = readFileSync(tokenFile, 'utf8').trim()
-// The window signs in with a ticket the token bought and may call /api/*, which the hooks are not part of.
-const doors = new Doors(token, port)
+// The window signs in with a ticket the token bought, signs what it asks, and may call /api/*, which the hooks are not part of.
+const doors = new Doors(token)
+/** A link that carries a secret, as it may stand on a command line. */
+const hop = (link: string) => `${url}/app/go?ticket=${doors.ticket(link)}`
 const windowed = (req: Request) => /^\/api\/(?!hook\/)/.test(new URL(req.url).pathname) && doors.knows(req)
 const denied = (req: Request) => foreign(req) || (req.headers.get('x-yap-token') !== token && !windowed(req))
 
@@ -138,8 +142,8 @@ const EDITABLE = ['draft', 'todo', 'escalated']
 // agent can read, a dialog is not something it can answer. YAP_YOLO=1 trusts whoever holds the token.
 const human = process.env.YAP_YOLO === '1' ? { confirm: async () => true } : new Dialog()
 async function vouch(question: string) {
-  if (!(await human.confirm(`${question}\n\nSay yes only if you asked for this just now. A crew agent can't answer this dialog; it can call yap's API.`)))
-    throw new Error('not confirmed on the desktop')
+  if (!(await human.confirm(`${question}\n\nSay yes only if you asked for this just now. An agent on this computer can ask yap for it too, but only you can answer here.`)))
+    throw new Error("There was no yes on your screen, so nothing changed.")
 }
 
 Bun.serve({
@@ -229,12 +233,21 @@ Bun.serve({
     // The window (src/app) and what it calls. Its files hold nothing secret; everything it shows comes from /api.
     '/app': req => (foreign(req) ? new Response('forbidden', { status: 403 }) : page('/app')),
     '/app/*': req => (foreign(req) ? new Response('forbidden', { status: 403 }) : page(new URL(req.url).pathname)),
-    '/app/in': req => {
-      if (foreign(req)) return new Response('forbidden', { status: 403 })
-      const q = new URL(req.url).searchParams
-      const cookie = doors.enter(q.get('ticket'))
-      const open = q.get('agent')
-      return new Response(null, { status: 303, headers: { location: `/app${open ? `#open=${encodeURIComponent(open)}` : ''}`, 'referrer-policy': 'no-referrer', ...(cookie ? { 'set-cookie': cookie } : {}) } })
+    // Who yap is, asked before the token is sent. It tells nothing to anyone without the token.
+    '/api/proof/:nonce': req => (foreign(req) || !/^[0-9a-f]{64}$/.test(req.params.nonce) ? new Response('forbidden', { status: 403 }) : Response.json({ proof: proof(token, port, req.params.nonce) })),
+    // A ticket for the page's key, and one for a link: each once, and only for this person's own browser.
+    '/api/app/enter': {
+      POST: async (req, server) => {
+        if (foreign(req) || !(await ours(server.requestIP(req)?.port ?? 0, port))) return new Response('forbidden', { status: 403 })
+        const b: any = await req.json().catch(() => null)
+        return Response.json({ key: doors.enter(String(b?.ticket ?? '')) })
+      },
+    },
+    '/app/go': async (req, server) => {
+      if (foreign(req) || !(await ours(server.requestIP(req)?.port ?? 0, port))) return new Response('forbidden', { status: 403 })
+      const to = doors.link(new URL(req.url).searchParams.get('ticket') ?? '')
+      if (!to) return new Response('This link worked once, or ran out. Make a new one in yap.', { status: 410 })
+      return new Response(null, { status: 303, headers: { location: to, 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' } })
     },
     '/api/app': api(() => {
       const { relay, connected, name } = browsers.status()
@@ -249,8 +262,8 @@ Bun.serve({
       POST: api((req, b) => {
         // The page can't make itself more doors.
         if (req.headers.get('x-yap-token') !== token) throw Object.assign(new Error('forbidden'), { status: 403 })
-        const agent = typeof b.agent === 'string' && b.agent ? `&agent=${encodeURIComponent(b.agent)}` : ''
-        return { url: `${url}/app/in?ticket=${doors.ticket()}${agent}` }
+        const agent = typeof b.agent === 'string' && b.agent ? `&open=${encodeURIComponent(b.agent)}` : ''
+        return { url: `${url}/app#ticket=${doors.ticket()}${agent}` }
       }, true),
     },
     '/api/agents/:kind/:id': { GET: api(req => desk.read(req.params.kind, req.params.id, Number(new URL(req.url).searchParams.get('after')) || 0)) },
@@ -260,20 +273,21 @@ Bun.serve({
     // Links open in the browser this person uses and is signed in to: the window has a profile of its own.
     '/api/app/browse': { POST: api((_, b) => browse(String(b.url ?? '')), true) },
     // The same as `yap quit`, which takes the icon away first: it would bring yap back.
-    '/api/app/quit': { POST: api(() => void Bun.spawn([process.execPath, join(import.meta.dir, 'cli.ts'), 'quit', '--yes'], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref(), true) },
+    '/api/app/quit': { POST: api(() => void spawn(own('cli.ts', 'quit', '--yes'), { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref(), true) },
     '/api/browsers/open': {
       POST: api(() => {
         if (!offered?.link || offered.until < Date.now()) throw new Error('That code has run out. Make a new one.')
-        browse(offered.link)
+        browse(hop(offered.link))
       }, true),
     },
     '/api/browsers/offer': {
       // `open`: in the browser this person uses, which the window may not be.
       POST: api(async (_, b) => {
         const offer = await browsers.offer(b.relay ? String(b.relay) : undefined, b.page ? String(b.page) : undefined)
-        if (b.open === true && offer.link) browse(offer.link)
+        if (b.open === true && offer.link) browse(hop(offer.link))
         offered = offer
-        return offer
+        // `open`: the link for a command line, good for a minute.
+        return { ...offer, open: offer.link && hop(offer.link) }
       }),
     },
     '/api/browsers/:id': { DELETE: api(async req => void (await browsers.remove(req.params.id))) },

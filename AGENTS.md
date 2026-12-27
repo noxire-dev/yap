@@ -52,6 +52,8 @@ A verb, a field or a message shape lives in all of these. Before finishing, say 
 
 ## Windows
 
+- Start a program with `spawn` or `spawnSync` of `src/start.ts`, and yap's own files with its `own()`: a bare name or a plain `bun` takes
+  what lies in the repo yap works in. `src/repo.check.ts` refuses the rest.
 - Several files are CRLF. Edit with the Edit tool; a Python heredoc mangles backticks and `\n` in TypeScript.
 - Paths are compared through `norm()` in `src/sessions.ts`, which also maps Git Bash's `/c/...` to `c:/...`.
 - Codex runs hooks through cmd, so its adapter is `yap hook`, not `sh`.

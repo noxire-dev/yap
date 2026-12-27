@@ -327,9 +327,10 @@ export class Yap {
    */
   static async pair(relay: string, code: string, me: string): Promise<Saved> {
     relay = relay.replace(/\/$/, '')
-    const [device, short, secret] = code.trim().replace(/^.*#pair=/, '').split('.')
+    // Three parts and no more: the relay chose the middle one, and could put a secret of its own in the computer's place.
+    const [device, short, secret, more] = code.trim().replace(/^.*#pair=/, '').split('.')
     const bytes = /^[\w-]{43}$/.test(secret ?? '') ? unb64(secret) : null
-    if (!/^[0-9a-f]{16}$/.test(device) || !short || !bytes) throw new YapError(400, 'that is not a whole code: copy all of it from the computer')
+    if (!/^[0-9a-f]{16}$/.test(device) || !/^[0-9a-f]{8}$/.test(short ?? '') || !bytes || more !== undefined) throw new YapError(400, 'that is not a whole code: copy all of it from the computer')
     const { id, token } = await http<{ id: string; token: string }>(`${relay}/claim`, 'POST', undefined, JSON.stringify({ v: V, device, code: short }))
     const key = await meet(relay, device, id, token, bytes, me)
     // Only a line that worked is worth keeping, and the computer hears of this browser on it.
@@ -712,7 +713,8 @@ export class Yap {
     if (!s.ready) return
     const text = await s.open(frame)
     if (text === null || this.session !== s) return
-    const m = JSON.parse(text)
+    // A page puts these in links. One that is not a web address, `javascript:` say, would run there: it gets ''.
+    const m = JSON.parse(text, (k, v) => (k === 'url' && typeof v === 'string' && !/^https?:\/\//i.test(v) ? '' : v))
     if (m.hi) {
       // Sealed under both nonces: it is the computer, and it is there now.
       s.up = true

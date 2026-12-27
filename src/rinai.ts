@@ -1,4 +1,5 @@
 import type { Card, Tracker } from './ports'
+import { spawn } from './start'
 
 // A constant, as in gh-rinai: nothing an issue says can send the token anywhere else.
 const HOST = process.env.RINAI_URL ?? 'https://rinai.dev'
@@ -13,7 +14,7 @@ export class Rinai implements Tracker {
     if (!this.token || Date.now() - this.token.at > 5 * 60_000) {
       let value = ''
       try {
-        const p = Bun.spawn(['gh', 'auth', 'token'], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
+        const p = spawn(['gh', 'auth', 'token'], { stdout: 'pipe', stderr: 'ignore', windowsHide: true })
         value = (await new Response(p.stdout).text()).trim()
       } catch {}
       if (!value) throw new Error('rinai needs the GitHub CLI signed in: run `gh auth login`')

@@ -30,7 +30,7 @@ const PAIRING = 10 * 60_000
 const TRIES = 5
 /** The computer says `ping` every 20 s (BEAT in src/bridge.ts). One quiet for two and a half of those is gone. */
 const QUIET = 50_000
-/** Held starts: how long, how many for one computer, and how big. */
+/** Held starts: how long, how many from one browser, and how big. */
 const HOLD = 24 * 60 * 60_000
 const HELD = 20
 const HELD_BYTES = 1024 * 1024
@@ -62,6 +62,8 @@ const tell = (ws: WebSocket | undefined, message: object | ArrayBuffer | Uint8Ar
 
 export class Device extends DurableObject<Env> {
   private quiet: number
+  /** A computer paired under this id once. Anyone may ask about any id, and only pairing stores something. */
+  private made = false
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
@@ -69,16 +71,22 @@ export class Device extends DurableObject<Env> {
     // Answered by the runtime, so a heartbeat never wakes this object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
     ctx.blockConcurrencyWhile(async () => {
-      const sql = ctx.storage.sql
-      sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
-      // Tokens from before the line was encrypted: those browsers have no key, and pair again.
-      sql.exec('DROP TABLE IF EXISTS token')
-      sql.exec('CREATE TABLE IF NOT EXISTS browser (hash TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, at INTEGER NOT NULL)')
-      sql.exec('CREATE TABLE IF NOT EXISTS held (n INTEGER PRIMARY KEY AUTOINCREMENT, browser TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0, blob BLOB NOT NULL, UNIQUE (browser, id))')
+      if (ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name = 'kv'").toArray().length) this.make()
     })
   }
 
+  private make() {
+    const sql = this.ctx.storage.sql
+    sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
+    // Tokens from before the line was encrypted: those browsers have no key, and pair again.
+    sql.exec('DROP TABLE IF EXISTS token')
+    sql.exec('CREATE TABLE IF NOT EXISTS browser (hash TEXT PRIMARY KEY, id TEXT UNIQUE NOT NULL, at INTEGER NOT NULL)')
+    sql.exec('CREATE TABLE IF NOT EXISTS held (n INTEGER PRIMARY KEY AUTOINCREMENT, browser TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, until INTEGER NOT NULL, taken INTEGER NOT NULL DEFAULT 0, blob BLOB NOT NULL, UNIQUE (browser, id))')
+    this.made = true
+  }
+
   private get(k: string) {
+    if (!this.made) return ''
     return this.ctx.storage.sql.exec<{ v: string }>('SELECT v FROM kv WHERE k = ?', k).toArray()[0]?.v ?? ''
   }
 
@@ -92,6 +100,7 @@ export class Device extends DurableObject<Env> {
   async pair(secret: string, code: string) {
     const [s, c] = [await hash(secret), await hash(code)]
     if (this.get('secret')) throw new Error('taken')
+    this.make()
     this.set('secret', s)
     this.offer(c)
   }
@@ -224,6 +233,7 @@ export class Device extends DurableObject<Env> {
 
   /** A browser's socket. One that may not connect is told so on it: a page never sees the status of a refused upgrade. */
   private async browser(req: Request) {
+    if (!this.made) return turnedAway()
     const offered = (req.headers.get('sec-websocket-protocol') ?? '').split(',').map(s => s.trim())
     const t = await hash(offered.find(p => p.startsWith('yap.t.'))?.slice(6) ?? '')
     const id = this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM browser WHERE hash = ?', t).toArray()[0]?.id
@@ -240,7 +250,7 @@ export class Device extends DurableObject<Env> {
   /** Sealed starts for a computer that is away. `mine` is the browser asking, null the computer. */
   private async held(req: Request, url: URL, mine: string | null) {
     const sql = this.ctx.storage.sql
-    const id = decodeURIComponent(url.pathname.split('/')[4] ?? '')
+    const id = url.pathname.split('/')[4] ?? ''
     const now = Date.now()
     if (!id) {
       if (req.method !== 'GET') return fail(404, 'not found')
@@ -260,7 +270,7 @@ export class Device extends DurableObject<Env> {
       // The same start again, its answer lost: it is here already.
       const had = sql.exec<{ until: number }>('SELECT until FROM held WHERE browser = ? AND id = ?', mine, id).toArray()[0]
       if (had) return Response.json({ id, until: had.until })
-      if (sql.exec<{ n: number }>('SELECT COUNT(*) n FROM held').one().n >= HELD) return fail(429, `${HELD} are waiting for this computer already`)
+      if (sql.exec<{ n: number }>('SELECT COUNT(*) n FROM held WHERE browser = ?', mine).one().n >= HELD) return fail(429, `${HELD} of yours are waiting for this computer already`)
       sql.exec('INSERT INTO held (browser, id, at, until, blob) VALUES (?, ?, ?, ?, ?)', mine, id, now, now + HOLD, blob)
       tell(this.computer(), { k: 'held' })
       await this.schedule()

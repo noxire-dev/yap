@@ -18,14 +18,39 @@ export interface Pairing {
 export async function pair(relay: string, had: Pairing | null, ask: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<Pairing & { code: string }> {
   if (had?.relay === relay) {
     const r = await ask(`${relay}/code`, { method: 'POST', headers: { authorization: `Bearer ${had.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ device: had.device }) })
-    if (r.ok) return { relay, device: had.device, secret: had.secret, code: ((await r.json()) as { code: string }).code }
+    if (r.ok) return whole({ relay, device: had.device, secret: had.secret, code: ((await r.json()) as { code: string }).code })
     // Anything but "I don't know you" is trouble: a new machine now would drop every browser there is.
     if (r.status !== 401 && r.status !== 404) throw new Error(`the relay said ${r.status}`)
   }
   const r = await ask(`${relay}/pair`, { method: 'POST' })
   if (!r.ok) throw new Error(`the relay said ${r.status}`)
   const { device, secret, code } = (await r.json()) as { device: string; secret: string; code: string }
-  return { relay, device, secret, code }
+  return whole({ relay, device, secret, code })
+}
+
+/** The link's secret goes behind what the relay sent: a relay that sent more than its two parts could put one it knows in its place. */
+function whole(p: Pairing & { code: string }) {
+  if (typeof p.secret !== 'string' || !/^[0-9a-f]{16}$/.test(p.device) || !/^[0-9a-f]{8}$/.test(p.code)) throw new Error('the relay did not answer with a pairing code')
+  return p
+}
+
+/** The most one answer of the relay may be: a held start is 1 MB and a nonce. */
+const ANSWER = 1024 * 1024 + 64 * 1024
+
+/**
+ * Every request to the relay. It is taken at its word and no further: sent on elsewhere, it could reach what only this
+ * computer can, and an answer without an end would fill its memory.
+ */
+const careful = (ask: typeof fetch) => async (url: string, init: RequestInit = {}) => {
+  const r = await ask(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(60_000) })
+  const parts: Uint8Array[] = []
+  let size = 0
+  // Leaving the loop hangs up.
+  for await (const part of (r.body ?? []) as AsyncIterable<Uint8Array>) {
+    if ((size += part.length) > ANSWER) throw new Error('the relay said more than it has to say')
+    parts.push(part)
+  }
+  return new Response([204, 304].includes(r.status) ? null : join(...parts), { status: r.status })
 }
 
 /** The socket to the relay. Bun's WebSocket at the edge; a fake in the check. */
@@ -264,6 +289,8 @@ const READS = new Set(['ping', 'watch', 'hello', 'projects', 'sessions', 'inbox'
 
 const oops = (status: number, why: string) => Object.assign(new Error(why), { status })
 const ID = /^[\w-]{8,64}$/
+/** Browser windows at once. Nobody has so many; a relay could say so, and each takes memory. */
+const MANY = 100
 
 /** A browser that may reach this computer. */
 interface Browser {
@@ -313,7 +340,11 @@ export class Links {
   private soon = new Set<string>()
   private later: Later
   private now: () => number
-  private ask: typeof fetch
+  private ask: ReturnType<typeof careful>
+  /** The question on the desktop is open. */
+  private asking = false
+  /** A start that will not open is worth one line in the log, however many the relay brings. */
+  private said = false
 
   constructor(
     private o: {
@@ -322,6 +353,8 @@ export class Links {
       store: Pick<Store, 'answer' | 'saveAnswer' | 'dropAnswers'>
       /** What a verb does: `remote()`. */
       answer: (verb: string, body: unknown) => Promise<unknown>
+      /** Asks the person at this computer, and throws unless they say yes. */
+      vouch: (question: string) => Promise<unknown>
       /** This computer's name, as a person knows it. */
       name: string
       /** Hears of a thread that changed. Without it a watched thread is looked at once a second. */
@@ -335,7 +368,7 @@ export class Links {
   ) {
     this.later = o.later ?? ((fn, ms) => void setTimeout(fn, ms))
     this.now = o.now ?? Date.now
-    this.ask = o.ask ?? fetch
+    this.ask = careful(o.ask ?? fetch)
     try {
       const p = JSON.parse(o.file.load() ?? 'null')
       if (p?.relay && p.device && p.secret) this.paired = p
@@ -386,13 +419,23 @@ export class Links {
     return (this.paired?.browsers ?? []).filter(b => b.seen).map(b => ({ id: b.id, name: b.name, at: b.at, seen: on.has(b.id) ? this.now() : b.seen, on: on.has(b.id) }))
   }
 
-  /** A link for one more browser. It works once, for ten minutes, and a new one replaces it. */
+  /**
+   * A link for one more browser, once the person at this computer said yes: whoever has it speaks as them, and any agent
+   * here can ask for one. It works once, for ten minutes, and a new one replaces it.
+   */
   async offer(relay?: string, page?: string): Promise<{ link: string | null; code: string; until: number }> {
     relay = (relay || this.paired?.relay || RINAI).replace(/\/$/, '')
-    if (!/^https?:\/\//.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
+    if (!/^https?:\/\/[^\s"#]+$/.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
     if (page && !/^https?:\/\/[^\s"#]+$/.test(page)) throw new Error('a page is a URL, like https://example.com/agents')
     const about = (await (await this.ask(`${relay}/`)).json().catch(() => null)) as { protocol?: string; version?: number } | null
     if (about?.protocol !== 'yap' || !(about.version! >= 2)) throw new Error(`${relay} is not a relay this yap can use: it needs the one in relay/ from this version or later`)
+    if (this.asking) throw oops(409, 'yap is asking about a browser on your screen already: answer that first')
+    this.asking = true
+    try {
+      await this.o.vouch(this.question(relay, page))
+    } finally {
+      this.asking = false
+    }
     const { code, ...pairing } = await pair(relay, this.paired, this.ask)
     const had = this.paired
     // The same computer at the same relay keeps its browsers. Anywhere else none of them could reach it.
@@ -410,6 +453,19 @@ export class Links {
     const whole = `${pairing.device}.${code}.${b64(secret)}`
     const opens = this.paired.page ?? PAGES[relay]
     return { link: opens ? `${opens}#pair=${whole}` : null, code: whole, until: this.offered.until }
+  }
+
+  private question(relay: string, page?: string) {
+    const [had, n] = [this.paired, this.list().length]
+    const moves = had && had.relay !== relay
+    // The page is handed the link, so one that is not Rinai's is named, whoever chose it and whenever.
+    const opens = page ?? (moves ? undefined : had?.page)
+    return [
+      'Let one more browser reach this computer? It can start agents in your projects and talk to them as you.',
+      ...(relay === RINAI ? [] : [`It connects through ${relay}.`]),
+      ...(opens ? [`The page that connects it: ${opens}`] : []),
+      ...(moves && n ? [`This leaves ${had.relay}, and ${n === 1 ? 'the browser' : `the ${n} browsers`} connected there can no longer reach this computer.`] : []),
+    ].join('\n\n')
   }
 
   /** This browser is out: its key is gone from here, so it is out whether or not the relay ever hears of it. */
@@ -439,8 +495,12 @@ export class Links {
   // The line.
 
   private told(m: { k?: string; conn?: string; id?: string }) {
-    if (m.k === 'open' && /^[0-9a-f]{16}$/.test(m.conn ?? '') && /^[0-9a-f]{16}$/.test(m.id ?? ''))
+    if (m.k === 'open' && /^[0-9a-f]{16}$/.test(m.conn ?? '') && /^[0-9a-f]{16}$/.test(m.id ?? '')) {
+      // Removed while the relay was out of reach. With a link out it may be the newcomer.
+      if (!this.who(m.id!) && !(this.offered && this.now() < this.offered.until)) return this.bridge?.tell({ k: 'revoke', id: m.id! })
+      if (this.sockets.size >= MANY && !this.sockets.has(m.conn!)) return
       this.sockets.set(m.conn!, { conn: m.conn!, id: m.id!, queue: Promise.resolve(), out: Promise.resolve(), session: null, proven: false, watch: {}, last: {} })
+    }
     if (m.k === 'close' && m.conn) {
       const s = this.sockets.get(m.conn)
       this.sockets.delete(m.conn)
@@ -687,9 +747,14 @@ export class Links {
   /** A held start: only what a browser here sealed, only while it is good, and only once. */
   private async start(browser: string, id: string, blob: Uint8Array<ArrayBuffer>) {
     const b = this.who(browser)
-    if (!b) return
+    // Removed while the relay was out of reach, and still leaving starts there.
+    if (!b) return /^[0-9a-f]{16}$/.test(browser) ? this.bridge?.tell({ k: 'revoke', id: browser }) : undefined
     const held = await unhold(unb64(b.key), who(this.paired!.device, browser), id, blob).catch(() => null)
-    if (!held) return console.error('a start left for later could not be opened, and was not run')
+    if (!held) {
+      if (!this.said) console.error('a start left for later could not be opened, and was not run')
+      this.said = true
+      return
+    }
     // One good for longer than its answer is kept could be run again after that.
     if (!(held.until > this.now() && held.until <= this.now() + KEEP)) return
     await this.once(browser, id, 'chat', held.body)

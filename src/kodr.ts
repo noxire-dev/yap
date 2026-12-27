@@ -7,13 +7,14 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { type Message, type Peer, wakePrompt, YapLocal } from '../sdk/local'
 import { label, threadChips } from './kodrChips'
+import { own, spawn } from './start'
 
 // Every thread status but a running one: a busy thread hears the message from its next hook instead.
 const SETTLED = new Set(['idle', 'completed', 'failed', 'cancelled', 'interrupted'])
 const REFRESH_MS = 30_000
 
 async function kodr(args: string[]) {
-  const p = Bun.spawn(['kodr', ...args], { stdout: 'pipe', stderr: 'pipe' })
+  const p = spawn(['kodr', ...args], { stdout: 'pipe', stderr: 'pipe' })
   const out = await new Response(p.stdout).text()
   return { ok: (await p.exited) === 0, out }
 }
@@ -63,7 +64,7 @@ const uiDir = process.env.KODR_PLUGIN_UI_DIR
 const publish = (file: string, value: unknown) =>
   uiDir ? Bun.write(join(uiDir, file), JSON.stringify(value)) : Promise.resolve(0)
 
-const start = () => Bun.spawn(['bun', 'src/cli.ts', 'start'], { cwd: `${import.meta.dir}/..` }).exited
+const start = () => spawn(own('cli.ts', 'start')).exited
 const yap = await YapLocal.connect({ start }).catch(async e => {
   await publish('status.json', { text: 'the yap daemon did not start', tone: 'error' })
   throw e

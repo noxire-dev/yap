@@ -1,0 +1,1 @@
+# Empty on purpose: yap starts Bun with this file, or Bun would take the bunfig.toml of the folder it is started in.

@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "[ -n \"$YAP_AGENT\" ] || bun \"${CLAUDE_PLUGIN_ROOT}/src/cli.ts\" start >/dev/null 2>&1; sh \"${CLAUDE_PLUGIN_ROOT}/hooks/yap.sh\" start",
+            "command": "[ -n \"$YAP_AGENT\" ] || bun --no-env-file \"--config=${CLAUDE_PLUGIN_ROOT}/src/empty.toml\" \"${CLAUDE_PLUGIN_ROOT}/src/cli.ts\" start >/dev/null 2>&1; sh \"${CLAUDE_PLUGIN_ROOT}/hooks/yap.sh\" start",
             "timeout": 15
           }
         ]

@@ -11,6 +11,7 @@ using System.IO;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -184,6 +185,9 @@ static class Say
     }
 }
 
+/// <summary>Something answers on yap's port and can't show that it is yap.</summary>
+class NotYap : Exception { public NotYap() : base("what answers on " + Place.Url + " can't show that it is yap") { } }
+
 static class Place
 {
     public static readonly string Home = Path.GetFullPath(Env("YAP_HOME") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".yap"));
@@ -216,6 +220,14 @@ static class Place
         catch (Exception) { }
     }
 
+    /// <summary>What bun is given, as FLAGS in src/start.ts: it takes no .env and no bunfig.toml from the folder it runs in.</summary>
+    public static string Command(string cli, params string[] args)
+    {
+        var line = new StringBuilder("--no-env-file " + Say.Arg("--config=" + Path.Combine(Path.GetDirectoryName(cli), "empty.toml")) + " " + Say.Arg(cli));
+        foreach (string a in args) line.Append(' ').Append(Say.Arg(a));
+        return line.ToString();
+    }
+
     /// <summary>Runs yap's own command line with no window. Null when it went well, else what it said.</summary>
     public static string Yap(int wait, params string[] args)
     {
@@ -223,9 +235,7 @@ static class Place
         {
             string[] parts = Parts();
             string bun = File.Exists(parts[0]) ? parts[0] : "bun.exe";
-            var line = new StringBuilder(Say.Arg(parts[1]));
-            foreach (string a in args) line.Append(' ').Append(Say.Arg(a));
-            var info = new ProcessStartInfo(bun, line.ToString()) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, WorkingDirectory = Home };
+            var info = new ProcessStartInfo(bun, Command(parts[1], args)) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, WorkingDirectory = Home };
             Directory.CreateDirectory(Home);
             using (var p = new Process { StartInfo = info })
             {
@@ -251,14 +261,43 @@ static class Place
         return false;
     }
 
-    public static HttpWebRequest Ask(string path, string method, int timeout)
+    static HttpWebRequest Plain(string path, string method, int timeout)
     {
         var r = (HttpWebRequest)WebRequest.Create(Url + path);
         r.Proxy = null;
+        r.AllowAutoRedirect = false;
         r.Method = method;
         r.Timeout = timeout;
         r.ReadWriteTimeout = timeout;
-        r.Headers["x-yap-token"] = Token();
+        return r;
+    }
+    static string Hex(byte[] b) { return BitConverter.ToString(b).Replace("-", "").ToLowerInvariant(); }
+    public static string Proof(string token, int port, string nonce)
+    {
+        using (var h = new HMACSHA256(Encoding.UTF8.GetBytes(token))) return Hex(h.ComputeHash(Encoding.UTF8.GetBytes("yap " + port + " " + nonce)));
+    }
+    /// <summary>With yap down any program can answer on its port, and the token is good again once yap is back: who answers shows first that it has it too.</summary>
+    static void Prove(string token, int timeout)
+    {
+        var b = new byte[32];
+        using (var random = new RNGCryptoServiceProvider()) random.GetBytes(b);
+        string nonce = Hex(b), said = "";
+        try
+        {
+            using (var res = Plain("/api/proof/" + nonce, "GET", timeout).GetResponse())
+            using (var s = new StreamReader(res.GetResponseStream(), Encoding.UTF8)) { var c = new char[200]; said = new string(c, 0, s.ReadBlock(c, 0, c.Length)); }
+        }
+        catch (WebException e) { if (e.Response == null) throw; e.Response.Close(); }
+        if (said != "{\"proof\":\"" + Proof(token, new Uri(Url).Port, nonce) + "\"}") throw new NotYap();
+    }
+
+    /// <summary>A request to yap, with the token once it has shown that it is yap. Throws when it has not.</summary>
+    public static HttpWebRequest Ask(string path, string method, int timeout)
+    {
+        string token = Token();
+        if (token != "") Prove(token, timeout);
+        var r = Plain(path, method, timeout);
+        r.Headers["x-yap-token"] = token;
         if (method != "GET") { r.ContentType = "application/json"; r.ContentLength = 0; }
         return r;
     }
@@ -331,7 +370,7 @@ class Keeper
             if (wait > 0) nudge.WaitOne(wait);
             if (over) return;
             if (fresh) continue;
-            string wrong = status > 0 ? "something that is not yap answers on " + Place.Url : Place.Yap(30000, "start", "--tray");
+            string wrong = status > 0 ? "what answers on " + Place.Url + " can't show that it is yap: another program, or a yap from before this version, which a restart of the computer ends" : Place.Yap(30000, "start", "--tray");
             if (wrong == null) continue;
             Place.Note("could not start yap (try " + tries.Used + " of " + Tries.Max + "): " + wrong);
             if (tries.GaveUp) Place.Note("gave up. Choose 'Try again' on the icon by the clock, or run: yap start");
@@ -366,6 +405,7 @@ class Keeper
             var res = e.Response as HttpWebResponse;
             if (res != null) { status = (int)res.StatusCode; res.Close(); }
         }
+        catch (NotYap) { status = 1; }
         catch (Exception) { }
         finally { open = null; }
         return was;
@@ -756,6 +796,8 @@ static class Selftest
         Is(Snapshot.Parse("{}").Agents.Count, 0, "an answer without agents"); Is(Snapshot.Parse("[]").Awake, true, "an answer of another shape");
         Is(Say.Head(new Snapshot()), "No agent is working", "nothing on");
 
+        Is(Place.Command("C:\\a b\\cli.ts", "start", "--tray"), "--no-env-file \"--config=C:\\a b\\empty.toml\" \"C:\\a b\\cli.ts\" \"start\" \"--tray\"", "bun takes nothing from the folder");
+
         var n = new Notices();
         Is(Read(n, A("a", "chat", "waiting", Q("q0"), 1) + "," + A("b", "spawn", "failed", "", 1), "all"), "", "what was so before is not news");
         Is(Read(n, A("a", "chat", "waiting", Q("q0"), 1), "all"), "", "the same question again");
@@ -787,6 +829,8 @@ static class Selftest
         Is(Say.Line(new Agent { Name = "R&D", State = "working" }), "R&&D: working", "& is not a shortcut");
         Is(Say.Arg("a b\\"), "\"a b\\\\\"", "a trailing slash"); Is(Say.Arg("a\"b"), "\"a\\\"b\"", "a quote");
         Is(Place.Key().StartsWith("Local\\yap-"), true, "the lock's name");
+        // The same as proof() in src/window.ts, whose check has this one too.
+        Is(Place.Proof("a token", 4170, "00ff"), "e5c1e96cc94327a57c0bfae1dc230f0c1638f9374e8885e7def462cdac318589", "what yap answers to show it is yap");
         // Lets go of exactly what it took: Windows answers with the state before.
         Native.SetThreadExecutionState(0x80000001);
         Is(Native.SetThreadExecutionState(0x80000000) & 1, 1u, "keeps the computer awake"); Is(Native.SetThreadExecutionState(0x80000000) & 1, 0u, "and lets go");

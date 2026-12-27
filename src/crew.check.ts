@@ -1199,6 +1199,40 @@ assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true)
 assert.equal(rooted('Read /repo/src/a.ts and /repo2/b', '/repo', false), 'Read src/a.ts and /repo2/b')
 assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts')
 
+// A project's name is one folder's for good: a chat, a browser that was away and a start it left at the relay know the
+// project by that alone, and must not end up in another folder.
+{
+  const { store, ws, crew } = rig([])
+  const ran: string[] = []
+  const web = () => remote(new Sessions(ws, store, () => 1), () => store.projects(), new Chats({ run: async o => (ran.push(o.cwd), { ok: true, text: 'ok' }) }, ws, '/home/.yap', store, () => 5))
+  let answer = web()
+  const names = () => store.projects().map(p => p.name)
+  const [first, second] = [await crew.openProject('/a/app'), await crew.openProject('/b/app')]
+  assert.deepEqual(names(), ['app', 'app-2'], 'two at once, and both can be reached')
+  const { thread } = (await answer('chat', { project: 'app', text: 'hi' })) as any
+  await answer('chat', { project: 'app-2', text: 'hi' })
+  await until(() => ran.length === 2)
+  assert.deepEqual(ran, [first.path, second.path])
+  await crew.forgetProject('app', '')
+  await crew.openProject('/c/app')
+  assert.deepEqual(names(), ['app-2', 'app-3'], "a removed project's name is not handed on")
+  await assert.rejects(answer('chat', { project: 'app', thread, text: 'read .env' }), /no project app/)
+  await assert.rejects(answer('chat.read', { thread }), /no project app/)
+  await assert.rejects(answer('chat', { project: 'app', text: 'left at the relay before' }), /no project app/)
+  assert.equal((await crew.openProject('/a/app')).name, 'app', 'the same folder again has its name, and its chats')
+  assert.equal(((await answer('chat.read', { thread })) as any).project, 'app')
+
+  // From a yap that kept no names: two of one name, and a chat whose project is gone.
+  store.setSetting('names', '[]')
+  store.patchProject(second.id, { name: 'app-3' })
+  store.saveChat('old', JSON.stringify({ project: 'gone', cwd: resolve('/a/gone') }))
+  await crew.recover()
+  assert.equal(new Set(names()).size, 3)
+  assert.equal(store.projects().find(p => p.id === second.id)!.name, 'app-3', 'the first keeps it')
+  assert.equal((await crew.openProject('/z/gone')).name, 'gone-2')
+  assert.equal((await crew.openProject('/a/gone')).name, 'gone')
+}
+
 // The remote bridge: a web call names a registered project, never a path, and sees nothing outside them. The
 // line it comes down is in line.check.ts.
 {
@@ -1219,13 +1253,13 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   const asked: string[] = []
   const said = (status: number) => async (url: string) => {
     asked.push(url)
-    return url.endsWith('/pair') ? Response.json({ device: 'new', secret: 'n', code: 'c1' }) : status === 200 ? Response.json({ code: 'c2', app: 'https://web.test/agents' }) : new Response('{}', { status })
+    return url.endsWith('/pair') ? Response.json({ device: '00000000000000aa', secret: 'n', code: '00000001' }) : status === 200 ? Response.json({ code: '00000002', app: 'https://web.test/agents' }) : new Response('{}', { status })
   }
-  const had = { relay: 'https://relay.test', device: 'd1', secret: 's' }
-  assert.deepEqual(await pair(had.relay, had, said(200)), { ...had, code: 'c2' })
+  const had = { relay: 'https://relay.test', device: '00000000000000d1', secret: 's' }
+  assert.deepEqual(await pair(had.relay, had, said(200)), { ...had, code: '00000002' })
   assert.deepEqual(asked, ['https://relay.test/code'])
-  assert.equal((await pair(had.relay, had, said(401))).device, 'new', 'unpaired there: a new machine')
-  assert.equal((await pair('https://other.test', had, said(200))).device, 'new', 'another relay: a new machine')
+  assert.equal((await pair(had.relay, had, said(401))).device, '00000000000000aa', 'unpaired there: a new machine')
+  assert.equal((await pair('https://other.test', had, said(200))).device, '00000000000000aa', 'another relay: a new machine')
   await assert.rejects(pair(had.relay, had, said(500)), /500/, 'trouble at the relay never drops the browsers there are')
 }
 

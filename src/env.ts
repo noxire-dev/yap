@@ -1,8 +1,10 @@
 import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 
-export const home = process.env.YAP_HOME ?? join(homedir(), '.yap')
+export const home = resolve(process.env.YAP_HOME || join(homedir(), '.yap'))
+// What yap starts runs in other folders.
+if (process.env.YAP_HOME) process.env.YAP_HOME = home
 export const port = Number(process.env.YAP_PORT ?? 4170)
 // 127.0.0.1, not localhost: Windows tries ::1 first and the daemon only binds v4.
 export const url = `http://127.0.0.1:${port}`

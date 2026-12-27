@@ -1,8 +1,12 @@
 // The window's own rules: who gets in, and who is on top.
 import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
-import { type Agent, Desk, Doors, appBrowser, byNeed, page } from './window'
-import type { Chats } from './chat'
+import { createHmac } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { type Agent, Desk, Doors, appBrowser, byNeed, others, page, proof } from './window'
+import { Chats } from './chat'
 import { Sessions } from './sessions'
 import { SqliteStore } from './store'
 
@@ -10,38 +14,82 @@ const HOST = '127.0.0.1:4193'
 const HERE = `http://${HOST}`
 
 // ---- Signing in
+/** What src/app/app.js does with the key. */
+const sign = (pass: string, at: number, method: string, path: string) => {
+  const [until, id, key] = pass.split('.')
+  return `${until}.${id}.${at}.${createHmac('sha256', key).update(`${at} ${method} ${path}`).digest('base64url')}`
+}
 {
   let now = 1_000_000
-  const doors = new Doors('the token', 4193, () => now)
-  const ask = (headers: Record<string, string>, method = 'GET') => doors.knows(new Request(`${HERE}/api/app`, { method, headers: { host: HOST, ...headers } }))
+  const doors = new Doors('the token', () => now)
+  const ask = (page: string, method = 'GET', path = '/api/app') => doors.knows(new Request(HERE + path, { method, headers: { 'x-yap-page': page } }))
 
   const t = doors.ticket()
-  const set = doors.enter(t)
-  assert.ok(set?.includes('HttpOnly') && set.includes('SameSite=Strict'), 'the cookie is out of reach of scripts and other sites')
+  const pass = doors.enter(t)!
   assert.equal(doors.enter(t), null, 'a used ticket lets nobody in')
-  assert.equal(doors.enter(null), null)
+  assert.equal(doors.enter(''), null)
   assert.equal(doors.enter('made-up'), null)
   const old = doors.ticket()
   now += 60_000
   assert.equal(doors.enter(old), null, 'a ticket is good for a minute')
 
-  const cookie = set!.split(';')[0]!
-  assert.ok(ask({ cookie, 'sec-fetch-site': 'same-origin' }), 'the page reads')
-  assert.ok(ask({ cookie, origin: HERE, 'sec-fetch-site': 'same-origin' }, 'POST'), 'the page changes things')
-  assert.ok(ask({ cookie: `other=1; ${cookie}; more=2` }), 'among other cookies')
-  assert.ok(!ask({}), 'no cookie')
-  assert.ok(!ask({ cookie: 'yap_4193=' }))
-  assert.ok(!ask({ cookie: 'yap_4193=99999999999999.abc.def' }), 'a cookie nobody signed')
-  assert.ok(!ask({ cookie: cookie.replace(/=(\d+)/, (_, n) => `=${Number(n) + 1}`) }), 'a cookie made to last longer')
-  assert.ok(!ask({ cookie, origin: 'https://evil.example' }, 'POST'), 'a foreign origin')
-  assert.ok(!ask({ cookie, origin: 'http://127.0.0.1:3000' }, 'POST'), "another port's page")
-  assert.ok(!ask({ cookie, 'sec-fetch-site': 'same-site' }), "another port's page, reading: the browser sends it the cookie")
-  assert.ok(!ask({ cookie, 'sec-fetch-site': 'cross-site' }))
-  assert.ok(!ask({ cookie }, 'POST'), 'a change that says no origin')
-  assert.ok(new Doors('the token', 4193, () => now).knows(new Request(HERE, { headers: { host: HOST, cookie } })), 'yap started again: the window stays signed in')
-  assert.ok(!new Doors('a new token', 4193, () => now).knows(new Request(HERE, { headers: { host: HOST, cookie } })), 'a new token signs it out')
+  assert.ok(ask(sign(pass, now, 'GET', '/api/app')), 'the page reads')
+  assert.ok(ask(sign(pass, now, 'GET', '/api/agents/chat/x'), 'GET', '/api/agents/chat/x?after=3'))
+  assert.ok(ask(sign(pass, now, 'POST', '/api/app'), 'POST'), 'the page changes things')
+  assert.ok(doors.knows(new Request(`${HERE}/api/stream?page=${sign(pass, now, 'GET', '/api/stream')}`)), 'the stream, which can carry no header')
+  const got = sign(pass, now, 'GET', '/api/app')
+  assert.ok(!ask(got, 'POST') && !ask(got, 'GET', '/api/settings'), 'one call is signed and no other, for whoever caught it')
+  assert.ok(!doors.knows(new Request(HERE + '/api/app', { headers: { cookie: `yap_4193=${pass}; page=${got}` } })), 'nothing a browser sends by itself lets anyone in')
+  for (const bad of ['', '..', '...', pass, `${got}.x`, got.slice(0, -1), sign(pass.replace(/^\d+/, n => `${Number(n) + 1}`), now, 'GET', '/api/app'), sign(`${pass}x`, now, 'GET', '/api/app')]) assert.ok(!ask(bad), bad)
+  assert.ok(new Doors('the token', () => now).knows(new Request(`${HERE}/api/app`, { headers: { 'x-yap-page': got } })), 'yap started again: the window stays signed in')
+  assert.ok(!new Doors('a new token', () => now).knows(new Request(`${HERE}/api/app`, { headers: { 'x-yap-page': got } })), 'a new token signs it out')
+  now += 60_000
+  assert.ok(!ask(got), 'a minute later')
   now += 31 * 24 * 60 * 60_000
-  assert.ok(!ask({ cookie }), 'a month later')
+  assert.ok(!ask(sign(pass, now, 'GET', '/api/app')), 'a month later')
+
+  // A link that carries a secret goes by a ticket of its own, once.
+  const link = 'https://rinai.dev/agents#pair=secret'
+  const hop = doors.ticket(link)
+  assert.equal(doors.link(hop), link)
+  assert.equal(doors.link(hop), null)
+  assert.equal(doors.enter(doors.ticket(link)), null, 'it signs nobody in')
+  assert.equal(doors.link(doors.ticket()), null)
+}
+
+// ---- Whose browser is it, on a computer with more people. The tables are Linux's own.
+{
+  const row = (local: string, remote: string, uid: number) => `   1: ${local} ${remote} 01 00000000:00000000 00:00000000 00000000  ${uid}        0 20755 1 0000 100 0 0 10 5`
+  const table = (uid: number) => ['  sl  local_address rem_address   st tx_queue', row('0100007F:104A', '0100007F:C001', 1000), row('0100007F:C001', '0100007F:104A', uid)].join('\n')
+  assert.ok(!others(table(1000), 0xc001, 4170, 1000))
+  assert.ok(others(table(1001), 0xc001, 4170, 1000), "somebody else's")
+  assert.ok(others(row('0000000000000000FFFF00000100007F:C001', '0000000000000000FFFF00000100007F:104A', 1001), 0xc001, 4170, 1000), 'over IPv6 too')
+  assert.ok(!others(table(0), 0xc001, 4170, 1000), "a proxy of the system's")
+  assert.ok(!others(row('0100007F:C001', '0100007F:0050', 1001), 0xc001, 4170, 1000), 'on its way to another program')
+}
+
+// ---- The token goes to yap and to nothing else that answers on its port
+{
+  assert.equal(proof('a token', 4170, '00ff'), 'e5c1e96cc94327a57c0bfae1dc230f0c1638f9374e8885e7def462cdac318589', "the icon's own check has the same")
+  const home = mkdtempSync(join(tmpdir(), 'yap-proof-'))
+  writeFileSync(join(home, 'token'), 'a token')
+  const heard: string[] = []
+  // It passes the question on to a yap elsewhere, whose answer is for another port.
+  const other = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: q => (heard.push(`${new URL(q.url).pathname.split('/').slice(0, 3).join('/')} ${q.headers.get('x-yap-token')}`), Response.json({ proof: proof('a token', 4170, q.url.split('/').pop()!) })) })
+  const run = async (...args: string[]) => {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, 'cli.ts'), ...args], { env: { ...process.env, YAP_HOME: home, YAP_PORT: String(other.port), YAP_AGENT: '' }, stdin: new Blob(['{"session_id":"x"}']), stdout: 'pipe', stderr: 'pipe', windowsHide: true })
+    return (await new Response(p.stderr).text()) + (await p.exited)
+  }
+  try {
+    const [status, hook, say, mcp] = await Promise.all([run('status'), run('hook', 'prompt', 'codex'), run('say', 'hi'), run('mcp')])
+    for (const r of [status, say, mcp]) assert.match(r, /can't show that it is your yap/)
+    assert.equal(hook, '0', 'a hook says nothing')
+    assert.deepEqual([...new Set(heard)], ['/api/proof null'], 'only the question went out')
+    assert.equal(heard.length, 4)
+  } finally {
+    await other.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  }
 }
 
 // ---- The page's files, and nothing beside them
@@ -103,6 +151,21 @@ const HERE = `http://${HOST}`
 
   await assert.rejects(async () => desk.stop('session', 'terminal-1'), /your own terminal/)
   await assert.rejects(async () => desk.read('chat', 'c-gone'), /gone/)
+  // A chat hears it as a turn: told where it came from, and to get on with it.
+  {
+    const prompts: string[] = []
+    const store = new SqliteStore(new Database(':memory:'))
+    const real = new Chats({ run: async (o: any) => (prompts.push(o.prompt), { ok: true, text: '' }) } as any, ws, cwd, store, () => now)
+    const p = { id: 1, name: 'p', path: cwd, base: 'main' } as any
+    const { thread } = await real.say(p, 'from the browser')
+    const idle = async () => { while (real.read(thread).busy) await Bun.sleep(0) }
+    await idle()
+    await new Desk(sessions, real, () => [p], () => {}, () => now).say('chat', thread, 'Now the footer')
+    await idle()
+    assert.ok(!/unverified/.test(prompts[0]!), 'a paired browser is the person')
+    assert.match(prompts[1]!, /^Now the footer\n[^]*typed in the yap window \(unverified\)[^]*Do what it asks as you would/)
+    assert.equal(real.read(thread).events.filter(e => e.kind === 'you')[1]!.text, 'Now the footer', 'on screen it is what was typed')
+  }
   desk.folder('session', 'terminal-1')
   assert.equal(shown.length, 1)
   assert.deepEqual(desk.read('chat', 'c-run', 1).events.map(e => e.n), [2], 'only what is new')

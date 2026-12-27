@@ -1,6 +1,7 @@
 import { homedir } from 'node:os'
 import { basename, join, resolve } from 'node:path'
 import type { AgentRunner, Card, Goal, Project, Store, Ticket, Tracker, Workspace } from './ports'
+import { norm } from './sessions'
 
 /** Review rounds a ticket gets before it lands in front of a human. */
 export const ROUNDS = 4
@@ -293,6 +294,7 @@ export class Crew {
 
   /** Whatever a dead process left mid-flight goes back on the board. Branches survive. */
   async recover() {
+    this.claimNames()
     for (const t of this.store.tickets()) {
       if (!['working', 'review', 'gate'].includes(t.status)) continue
       const p = this.project(t.project_id)
@@ -316,6 +318,43 @@ export class Crew {
     this.kick()
   }
 
+  /**
+   * Which folder each project's name stands for, removed projects' too: chats, a browser that has been away and what it
+   * left at the relay know a project by its name alone, so a name never comes to mean another folder.
+   */
+  private names = () => new Map<string, string>(JSON.parse(this.store.setting('names') ?? '[]'))
+
+  /** The name of the project in this folder: the one it had, else the folder's own, with a number when that one is spoken for. */
+  private nameOf(path: string, names = this.names()) {
+    const at = norm(path)
+    const had = [...names].find(([, folder]) => folder === at)?.[0]
+    if (had !== undefined) return had
+    let name = basename(path)
+    for (let n = 2; names.has(name); n++) name = `${basename(path)}-${n}`
+    names.set(name, at)
+    this.store.setSetting('names', JSON.stringify([...names]))
+    return name
+  }
+
+  /** Projects and chats from before names were kept: the first of two projects with one name keeps it. */
+  private claimNames() {
+    const names = this.names()
+    const twice: Project[] = []
+    for (const p of this.store.projects()) {
+      if (!names.has(p.name)) names.set(p.name, norm(p.path))
+      else if (names.get(p.name) !== norm(p.path)) twice.push(p)
+    }
+    for (const row of this.store.chats()) {
+      try {
+        const t = JSON.parse(row)
+        // Only a chat that reads stands in the project's own folder; of another, a removed project's folder is not known.
+        if (typeof t.project === 'string' && !names.get(t.project)) names.set(t.project, t.branch || t.board ? '' : norm(String(t.cwd)))
+      } catch {}
+    }
+    this.store.setSetting('names', JSON.stringify([...names]))
+    for (const p of twice) this.store.patchProject(p.id, { name: this.nameOf(p.path) })
+  }
+
   /** The project for the repo `input` sits in, added if it is new. `init` makes a repo of a plain directory. */
   async openProject(input: string, init = false) {
     const dir = resolve(input.trim().replace(/^["']|["']$/g, '').replace(/^~(?=[\\/]|$)/, homedir()))
@@ -323,10 +362,10 @@ export class Crew {
     const path = await this.ws.root(dir)
     const base = path && (await this.ws.branch(path))
     if (!path || !base) throw new Error(`${dir} is not inside a git repo on a branch. \`yap init\` makes it one`)
-    const known = this.store.projects().find(p => p.path === path)
+    const known = this.store.projects().find(p => norm(p.path) === norm(path))
     if (known) return known
     const p = this.store.addProject({
-      name: basename(path),
+      name: this.nameOf(path),
       path,
       base,
       gate: this.ws.gateHint(path),

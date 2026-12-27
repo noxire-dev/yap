@@ -1,10 +1,11 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { basename, dirname, join, normalize, sep } from 'node:path'
 import { type ChatEvent, type Chats, rooted } from './chat'
 import type { Project } from './ports'
 import { type Sessions, norm } from './sessions'
+import { spawn, which } from './start'
 
 /** The browsers connected to this computer. Y1's `Links` in `src/bridge.ts` is one; a fake in the check. */
 export interface Browsers {
@@ -53,55 +54,82 @@ const TICKET = 60_000
 const STAY = 30 * 24 * 60 * 60_000
 
 /**
- * How a browser window gets to call this yap. Whoever holds the token asks for a ticket, a link good once and for a
- * minute, and the browser that opens it gets a cookie. The cookie is signed with the token and nothing is kept, so
- * a window left open works again after yap restarts, and a new token signs everyone out.
+ * How a browser window gets to call this yap. Whoever holds the token asks for a ticket, good once and for a minute,
+ * and the page that hands it in gets a key. It is no cookie: a browser sends those to every port of a host, and any
+ * program may answer on another. The page keeps the key where only this port's pages can read it and signs each call
+ * with it, so it goes nowhere, not even to a program that took yap's port. The key is made from the token and nothing
+ * is kept, so a window left open works again after yap restarts, and a new token signs everyone out.
  */
 export class Doors {
-  private tickets = new Map<string, number>()
-  /** Cookies are shared by every port of a host, so the name carries ours. */
-  readonly cookie: string
+  private tickets = new Map<string, { until: number; to?: string }>()
 
-  constructor(private token: string, port: number, private now: () => number = Date.now) {
-    this.cookie = `yap_${port}`
-  }
+  constructor(private token: string, private now: () => number = Date.now) {}
 
-  private sign = (body: string) => createHmac('sha256', this.token).update(`window ${body}`).digest('base64url')
+  private key = (body: string) => mac(this.token, `page ${body}`, 'base64url')
 
-  ticket() {
-    for (const [t, until] of this.tickets) if (until <= this.now()) this.tickets.delete(t)
+  /** For the window, or with `to` for a link that nobody should read off a command line. */
+  ticket(to?: string) {
+    for (const [t, { until }] of this.tickets) if (until <= this.now()) this.tickets.delete(t)
     const t = randomBytes(24).toString('base64url')
-    this.tickets.set(t, this.now() + TICKET)
+    this.tickets.set(t, { until: this.now() + TICKET, to })
     return t
   }
 
-  /** A `Set-Cookie` for a ticket that is still good, which it no longer is after; null for any other. */
-  enter(ticket: string | null) {
-    const until = this.tickets.get(ticket ?? '')
-    this.tickets.delete(ticket ?? '')
-    if (!until || until <= this.now()) return null
+  private take(ticket: string) {
+    const t = this.tickets.get(ticket)
+    this.tickets.delete(ticket)
+    return t && t.until > this.now() ? t : null
+  }
+
+  /** `<until>.<random>.<key>` for a window's ticket that is still good, which it no longer is after; null for any other. */
+  enter(ticket: string) {
+    const t = this.take(ticket)
+    if (!t || t.to) return null
     const body = `${this.now() + STAY}.${randomBytes(9).toString('base64url')}`
-    return `${this.cookie}=${body}.${this.sign(body)}; Path=/; Max-Age=${STAY / 1000}; HttpOnly; SameSite=Strict`
+    return `${body}.${this.key(body)}`
+  }
+
+  /** The link behind a ticket. */
+  link(ticket: string) {
+    return this.take(ticket)?.to ?? null
   }
 
   /**
-   * Whether this request comes from the page, signed in. Another port on this computer is the same site to a
-   * browser, so SameSite alone lets its pages send the cookie: the browser's own word for where a request was made
-   * has to say it was ours, and a change has to carry our origin.
+   * Whether the page made this request: `<until>.<random>.<when>.<HMAC(key, "<when> <method> <path>")>`, in a header or,
+   * where a page can set none, in the address. Good for a minute.
    */
   knows(req: Request) {
-    const host = req.headers.get('host')
-    const origin = req.headers.get('origin')
-    const site = req.headers.get('sec-fetch-site')
-    if (site !== null && site !== 'same-origin') return false
-    if (origin === null ? req.method !== 'GET' : origin !== `http://${host}`) return false
-    const value = (req.headers.get('cookie') ?? '').split(/;\s*/).find(c => c.startsWith(`${this.cookie}=`))?.slice(this.cookie.length + 1)
-    const cut = value?.lastIndexOf('.') ?? -1
-    if (!value || cut < 1) return false
-    const body = value.slice(0, cut)
-    const given = Buffer.from(value.slice(cut + 1)), right = Buffer.from(this.sign(body))
-    return given.length === right.length && timingSafeEqual(given, right) && Number(body.split('.')[0]) > this.now()
+    const url = new URL(req.url)
+    const [until, id, at, given, more] = (req.headers.get('x-yap-page') ?? url.searchParams.get('page') ?? '').split('.')
+    if (!given || more !== undefined || !(Number(until) > this.now()) || !(Math.abs(this.now() - Number(at)) < TICKET)) return false
+    const [a, b] = [Buffer.from(given), Buffer.from(mac(this.key(`${until}.${id}`), `${at} ${req.method} ${url.pathname}`, 'base64url'))]
+    return a.length === b.length && timingSafeEqual(a, b)
   }
+}
+
+const mac = (key: string, text: string, as: 'hex' | 'base64url') => createHmac('sha256', key).update(text).digest(as)
+
+/** What yap answers to a random `nonce`, so whoever is about to send the token knows it is yap that gets it. */
+export const proof = (token: string, port: number, nonce: string) => mac(token, `yap ${port} ${nonce}`, 'hex')
+
+/** Whether /proc/net/tcp and tcp6 say the connection from `peer` to `port` is another person's. Root's is a proxy's. */
+export const others = (tables: string, peer: number, port: number, me: number) => {
+  const hex = (n: number) => `:${n.toString(16).toUpperCase().padStart(4, '0')}`
+  return tables.split('\n').map(l => l.trim().split(/\s+/)).some(f => f[1]?.endsWith(hex(peer)) && f[2]?.endsWith(hex(port)) && ![0, me].includes(Number(f[7])))
+}
+
+/**
+ * Whether the browser on the other end is this person's. On Linux and Mac everyone on the computer can read what a
+ * program was started with, a browser's link included, and could be quicker with it. Windows shows that to nobody else.
+ */
+export async function ours(peer: number, port: number) {
+  if (process.platform === 'win32') return true
+  const me = process.getuid!()
+  // No line at all is a browser outside, let in by whoever runs this machine: a container, WSL.
+  if (process.platform === 'linux') return !others(['tcp', 'tcp6'].map(t => (existsSync(`/proc/net/${t}`) ? readFileSync(`/proc/net/${t}`, 'utf8') : '')).join('\n'), peer, port, me)
+  // Lists this person's own connections and nobody else's.
+  const p = spawn(['/usr/sbin/lsof', '-nP', '-a', '-u', String(me), `-iTCP:${peer}`, '-Fn'], { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore' })
+  return new RegExp(`^n\\S+:${peer}->\\S+:${port}$`, 'm').test(await new Response(p.stdout).text())
 }
 
 // ---- Who is here
@@ -121,6 +149,8 @@ const line = (s: string, max = 160) => {
   const one = s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
   return one.length > max ? `${one.slice(0, max - 1)}…` : one
 }
+
+const WINDOW = 'the yap window'
 
 export class Desk {
   constructor(
@@ -208,18 +238,18 @@ export class Desk {
 
   /**
    * What the person typed to an agent: a turn for a chat, a message for one that runs elsewhere, an answer with `re`.
-   * It says it came through yap's window and not more: an agent can read the token that opens one.
+   * Each is told it came through yap's window and not more: an agent can read the token that opens one.
    */
   async say(kind: string, id: string, text: string, re?: string) {
     this.find(kind, id)
     if (kind === 'chat') {
       const p = this.projects().find(p => p.name === this.chats.projectOf(id))
       if (!p) throw new Error('That project is no longer in yap.')
-      return this.chats.say(p, text, id)
+      return this.chats.say(p, text, id, undefined, undefined, { via: WINDOW })
     }
     const s = this.sessions.list().find(s => s.id === id || (kind === 'spawn' && s.id.startsWith(id)))
     if (!s) throw Object.assign(new Error("It can't hear you yet. Try again in a moment."), { status: 409 })
-    await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: 'the yap window' })
+    await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: WINDOW })
   }
 
   stop(kind: string, id: string) {
@@ -247,7 +277,7 @@ export const computer = () => hostname()
 
 // ---- This computer's screen
 
-const start = (cmd: string[]) => Bun.spawn(cmd, { stdio: ['ignore', 'ignore', 'ignore'], detached: true } as any).unref()
+const start = (cmd: string[]) => spawn(cmd, { stdio: ['ignore', 'ignore', 'ignore'], detached: true } as any).unref()
 
 /** A folder in Explorer, Finder or whatever there is. */
 export function reveal(path: string) {
@@ -267,7 +297,7 @@ export function appBrowser(there: (p: string) => boolean = existsSync, env: Reco
     return ['Microsoft\\Edge\\Application\\msedge.exe', 'Google\\Chrome\\Application\\chrome.exe'].flatMap(exe => roots.map(r => `${r}\\${exe}`)).find(there) ?? null
   }
   if (platform === 'darwin') return ['Google Chrome', 'Microsoft Edge'].map(n => `/Applications/${n}.app/Contents/MacOS/${n}`).find(there) ?? null
-  return ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'].map(n => Bun.which(n)).find(Boolean) ?? null
+  return ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'].map(n => which(n)).find(Boolean) ?? null
 }
 
 /**
@@ -313,7 +343,7 @@ export function pickFolder(dry = false) {
           ? ['osascript', '-e', 'POSIX path of (choose folder with prompt "Choose a project folder")']
           : ['zenity', '--file-selection', '--directory', '--title=Choose a project folder']
     try {
-      const p = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true, env: { ...process.env, ...(dry ? { YAP_DRY: '1' } : {}) } })
+      const p = spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true, env: { ...process.env, ...(dry ? { YAP_DRY: '1' } : {}) } })
       return (await new Response(p.stdout).text()).trim() || null
     } catch {
       throw new Error("There is no folder box on this computer. Type the folder's path.")

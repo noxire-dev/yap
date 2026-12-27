@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { connect } from 'node:net'
 import { dirname, join } from 'node:path'
 import { childEnv } from './env'
+import { spawn, which } from './start'
 
 const WIN = process.platform === 'win32'
 
@@ -20,7 +21,7 @@ export interface Run {
 /** End a process and everything it started, while it still runs. */
 export function killTree(p: { pid: number; kill(): void }) {
   // Windows has no signal a parent passes on: killing `cmd` or an npm shim alone leaves what it started.
-  if (WIN) Bun.spawn(['taskkill', '/T', '/F', '/PID', String(p.pid)], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true })
+  if (WIN) spawn(['taskkill', '/T', '/F', '/PID', String(p.pid)], { stdio: ['ignore', 'ignore', 'ignore'], windowsHide: true })
   else p.kill()
 }
 
@@ -85,7 +86,7 @@ function signal(group: number, s: 'SIGTERM' | 'SIGKILL') {
 /** Runs a command the person set for the project. Nothing it starts outlives it, or `end()`. */
 export function shell(command: string, cwd: string, env: Record<string, string>, hear: (text: string) => void) {
   // As the gate does it: cmd parses its own line, so it is handed over verbatim inside the quotes /s strips.
-  const p = Bun.spawn(WIN ? ['cmd', '/d', '/s', '/c', `"${command}"`] : ['sh', '-c', command], {
+  const p = spawn(WIN ? ['cmd', '/d', '/s', '/c', `"${command}"`] : ['sh', '-c', command], {
     cwd,
     stdin: 'ignore',
     stdout: 'pipe',
@@ -276,11 +277,11 @@ export async function once(command: string, dir: string, env: Record<string, str
 /** Opens a folder in the code editor this computer has. */
 export function openEditor(dir: string) {
   for (const [name, exe] of [['code', 'Code.exe'], ['cursor', 'Cursor.exe'], ['windsurf', 'Windsurf.exe'], ['zed', 'Zed.exe']]) {
-    const found = Bun.which(name)
+    const found = which(name)
     if (!found) continue
     // The .cmd on the path is a console script beside the app itself.
     const app = [join(dirname(found), '..', exe), join(dirname(found), '..', '..', '..', exe)].find(existsSync)
-    Bun.spawn([WIN && app ? app : found, dir], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
+    spawn([WIN && app ? app : found, dir], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref()
     return
   }
   throw Object.assign(new Error('No code editor was found on that computer: VS Code, Cursor, Windsurf or Zed.'), { status: 409 })

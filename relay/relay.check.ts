@@ -2,7 +2,7 @@
 // about 20 s. What an attacker who owns the relay can try is in src/line.check.ts.
 import assert from 'node:assert/strict'
 import { Database } from 'bun:sqlite'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -10,7 +10,7 @@ import { Yap, YapError } from '../sdk/remote'
 import { Links } from '../src/bridge'
 import { SqliteStore } from '../src/store'
 
-const port = 8791
+const port = Number(process.env.RELAY_PORT ?? 8791)
 const relay = `http://127.0.0.1:${port}`
 const state = mkdtempSync(join(tmpdir(), 'yap-relay-'))
 // The computer's clock runs ten times as fast here, and so does the relay's patience with it.
@@ -40,6 +40,7 @@ const computer = () =>
     file: { load: () => file.text, save: t => (file.text = t) },
     store,
     name: 'desk',
+    vouch: async () => {},
     answer: async (verb, body: any) => {
       ran.push([verb, body])
       return hang ? new Promise(() => {}) : verb === 'chat.diff' ? { patch: 'é'.repeat(450_000) } : verb === 'sessions' || verb === 'chats' ? [] : { verb, size: body?.text?.length }
@@ -52,9 +53,23 @@ try {
   await until('the relay is up', () => fetch(relay).then(r => r.ok, () => false))
   assert.deepEqual((await ask('GET', '/')).body, { protocol: 'yap', version: 2 })
 
+  // Asking about computers that do not exist leaves nothing behind.
+  const stored = () => readdirSync(state, { recursive: true }).filter(f => /[0-9a-f]{64}\.sqlite$/.test(String(f))).filter(f => new Database(join(state, String(f)), { readonly: true }).query("SELECT 1 FROM sqlite_master WHERE name IN ('kv', 'browser', 'held')").all().length).length
+  for (let i = 0; i < 5; i++) {
+    const nobody = `${i}`.padStart(16, '0')
+    assert.equal((await ask('GET', `/d/${nobody}/held`)).status, 404)
+    assert.equal((await ask('DELETE', `/d/${nobody}`)).status, 404)
+    assert.equal((await ask('POST', '/code', 'x', { device: nobody })).status, 401)
+    assert.equal((await ask('POST', '/claim', '', { v: 2, device: nobody, code: 'x' })).status, 403)
+    const line = new WebSocket(`${relay.replace('http', 'ws')}/line?device=${nobody}`, ['yap.2', 'yap.t.x'])
+    assert.equal(await new Promise(r => (line.onclose = e => r(e.code))), 4401)
+  }
+  assert.equal(stored(), 0)
+
   // A code while the computer is not there is not spent, and the relay's half is good for five guesses.
   const p = (await ask('POST', '/pair')).body
   assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
+  assert.equal(stored(), 1, 'pairing is what stores')
   assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
   for (let i = 0; i < 5; i++) assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: 'nope' })).status, 403)
   assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 403, 'burned')
@@ -116,8 +131,12 @@ try {
   assert.deepEqual(await second.held(), [], 'only its own')
   await assert.rejects(second.unhold('held-0002'), says(404))
   await yap.unhold('held-0002')
-  for (let i = 0; i < 18; i++) await second.hold({ text: 'x' })
+  for (let i = 0; i < 20; i++) await second.hold({ text: 'x' })
   await assert.rejects(second.hold({ text: 'x' }), says(429))
+  // Twenty each: one browser cannot take the places of another.
+  await yap.hold({ text: 'x' }, 'held-0004')
+  await yap.unhold('held-0004')
+  assert.equal((await ask('GET', `/d/${device}/held/%zz`, saved.token)).status, 400)
   for (const h of await second.held()) await second.unhold(h.id)
   assert.equal((await fetch(`${relay}/d/${device}/held/held-0009`, { method: 'PUT', headers: { authorization: `Bearer ${saved.token}` }, body: 'x'.repeat(1_100_000) })).status, 413)
 
@@ -143,6 +162,17 @@ try {
   // Left while it is there: taken at once.
   await yap.hold({ text: 'four' })
   await until('taken', () => ran.some(r => r[1]?.text === 'four'))
+
+  // Removed while the line is down: the relay lets go of it when the computer is back, by itself.
+  const third = new Yap(await Yap.pair(relay, (await links.offer()).code, 'Old laptop'))
+  await until('on', () => third.status === 'on')
+  links.stop()
+  await until('away', () => third.status === 'away')
+  links.remove(third.saved.id)
+  links = computer()
+  await until('out', () => third.status === 'revoked')
+  assert.equal((await ask('GET', `/d/${device}/held`, third.saved.token)).status, 401)
+  await until('back', () => yap.status === 'on' && second.status === 'on')
 
   // One browser out, then all of them.
   links.remove(saved.id)

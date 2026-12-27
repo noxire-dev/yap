@@ -7,6 +7,7 @@
  * <board> <verb>` as an argument list: a card's text is data, never a command.
  */
 import type { Readable } from 'node:stream'
+import { spawn } from './start'
 
 /** Runs `gh` with these arguments. The concrete one spawns it; a check passes a fake. */
 export type Gh = (args: string[], input?: string) => Promise<{ ok: boolean; out: string }>
@@ -170,7 +171,7 @@ export const GH_ENV = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHU
  * hangs is killed after a minute.
  */
 export const spawnGh: Gh = async (args, input) => {
-  const p = Bun.spawn(['gh', ...args], { stdin: input === undefined ? 'ignore' : 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(60_000) })
+  const p = spawn(['gh', ...args], { stdin: input === undefined ? 'ignore' : 'pipe', stdout: 'pipe', stderr: 'pipe', windowsHide: true, signal: AbortSignal.timeout(60_000) })
   if (input !== undefined && p.stdin) {
     p.stdin.write(input)
     p.stdin.end()
