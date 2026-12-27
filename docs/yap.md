@@ -331,6 +331,9 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
   `init: true` makes both). `POST /api/projects/forget { name }` removes one and stops the chats and spawns working in it;
   the question on the screen says how many, and the answer has it as `stopped`. Sessions in a terminal go on.
 
+What was typed and not sent stays: over a look elsewhere, a restart of yap, a start that was refused, and an agent that
+left meanwhile. The page remembers the last agent, model and project one was started with, in that window.
+
 `/app?demo=<scene>` draws it without a daemon's data, for pictures; the scenes are listed in `src/app/demo.js`.
 
 ## Remote
