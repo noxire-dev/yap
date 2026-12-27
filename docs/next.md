@@ -115,4 +115,14 @@ yap.close(): void
 
 ## Results
 
-(the lead fills this in)
+All seven pieces are built. Changes to the contract while building:
+
+- Rinai's page is known to the computer. The relay never names it.
+- The window signs its calls with a key the page keeps, not a cookie: a browser shares cookies between ports.
+- Pairing a browser asks for a yes on the computer's screen.
+- `stopped` is a state of its own. The window can start an agent, and cancel a code.
+- Every program yap starts goes through `src/start.ts`, and no file of a project is read as yap's own settings.
+
+Left out: the terminal in the page, several repositories in one workspace, other agents, the running app seen from
+another computer, icons on Mac and Linux. Weak: images sent from Rinai are not shown in the conversation, and Codex
+cannot use MCP servers or plugins in a chat.
