@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
 import { YapLocal, YapError as LocalError, wakePrompt } from '../sdk/local'
 import { Yap, YapError } from '../sdk/remote'
-import { Bridge, remote } from './bridge'
+import { BEAT, Bridge, pair, remote } from './bridge'
 import { boardArgs, boardRpc, isSlug } from './board'
 import { carriedFrom, claudeArgs, skillPlugins } from './agent'
 import { Chats, fitted, rooted } from './chat'
@@ -1212,12 +1212,25 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
 
   const sent: string[] = []
   const lines: any[] = []
-  const later: (() => void)[] = []
+  let later: { fn: () => void; ms: number }[] = []
+  let clock = 0
+  // Runs what is due up to `ms` from now, in order: heartbeats and reconnects alike.
+  const pass = (ms: number) => {
+    const end = clock + ms
+    for (;;) {
+      const next = later.filter(t => t.ms <= end).sort((a, b) => a.ms - b.ms)[0]
+      if (!next) break
+      later = later.filter(t => t !== next)
+      clock = next.ms
+      next.fn()
+    }
+    clock = end
+  }
   const bridge = new Bridge({ relay: 'https://relay.test', device: 'd1', secret: 's' }, answer, (url, secret) => {
-    const l = { url, secret, send: (t: string) => sent.push(t), close() {}, onopen: null, onmessage: null, onclose: null } as any
+    const l = { url, secret, pings: 0, closed: false, send: (t: string) => (t === 'ping' ? l.pings++ : sent.push(t)), close: () => (l.closed = true), onopen: null, onmessage: null, onclose: null } as any
     lines.push(l)
     return l
-  }, fn => later.push(fn))
+  }, (fn, ms) => later.push({ fn, ms: clock + ms }), () => clock)
   assert.equal(lines[0].url, 'wss://relay.test/connect?device=d1')
   lines[0].onopen()
   await lines[0].onmessage({ data: JSON.stringify({ id: 'c1', verb: 'projects' }) })
@@ -1226,9 +1239,47 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.match(JSON.parse(sent[1]).error, /no project nope/)
   lines[0].onclose()
   assert.equal(bridge.connected, false)
-  later[0]()
+  pass(1000)
   assert.equal(lines.length, 2, 'reconnected')
+  // A relay from before heartbeats never answers one, and its silence is not a dead line.
+  lines[1].onopen()
+  pass(BEAT * 5)
+  assert.equal(lines.length, 2)
+  assert.ok(lines[1].pings > 3)
+  // One that answers and then goes silent is a socket that died in its sleep: it never says so, and is replaced.
+  lines[1].onmessage({ data: 'pong' })
+  pass(BEAT * 2)
+  assert.equal(bridge.connected, true, 'not at the first late answer')
+  pass(BEAT * 2)
+  assert.equal(lines.length, 3, 'a dead line is replaced')
+  assert.equal(lines[1].closed, true)
+  lines[2].onopen()
+  lines[1].onclose() // the dead one, closing late, takes nothing with it
+  assert.equal(bridge.connected, true)
+  assert.equal(lines.length, 3)
+  // A dial that never opens is given up too.
+  lines[2].onclose()
+  pass(1000)
+  assert.equal(lines.length, 4)
+  pass(BEAT * 4)
+  assert.ok(lines.length > 4, 'a dial that hangs is tried again')
   bridge.stop()
+  const n = lines.length
+  pass(BEAT * 10)
+  assert.equal(lines.length, n, 'stopped')
+
+  // One more browser keeps the machine, and with it every browser already connected.
+  const asked: string[] = []
+  const said = (status: number) => async (url: string) => {
+    asked.push(url)
+    return url.endsWith('/pair') ? Response.json({ device: 'new', secret: 'n', code: 'c1' }) : status === 200 ? Response.json({ code: 'c2', app: 'https://web.test/agents' }) : new Response('{}', { status })
+  }
+  const had = { relay: 'https://relay.test', device: 'd1', secret: 's' }
+  assert.deepEqual(await pair(had.relay, had, said(200)), { ...had, code: 'c2', app: 'https://web.test/agents' })
+  assert.deepEqual(asked, ['https://relay.test/code'])
+  assert.equal((await pair(had.relay, had, said(401))).device, 'new', 'unpaired there: a new machine')
+  assert.equal((await pair('https://other.test', had, said(200))).device, 'new', 'another relay: a new machine')
+  await assert.rejects(pair(had.relay, had, said(500)), /500/, 'trouble at the relay never drops the browsers there are')
 }
 
 // doing and the user's inbox: a session says what it is on, and peers and the web see it. Its question to the user

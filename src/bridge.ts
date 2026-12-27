@@ -9,6 +9,22 @@ export interface Pairing {
   secret: string
 }
 
+/**
+ * A pairing code from the relay. A machine it already knows asks for one more, so a second browser never cuts off the
+ * first; one it doesn't (another relay, unpaired there, or a relay from before /code) becomes a new machine.
+ */
+export async function pair(relay: string, had: Pairing | null, ask: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<Pairing & { code: string; app?: string }> {
+  if (had?.relay === relay) {
+    const r = await ask(`${relay}/code`, { method: 'POST', headers: { authorization: `Bearer ${had.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ device: had.device }) })
+    if (r.ok) return { ...had, ...((await r.json()) as { code: string; app?: string }) }
+    // Anything but "I don't know you" is trouble: a new machine now would drop every browser there is.
+    if (r.status !== 401 && r.status !== 404) throw new Error(`the relay said ${r.status}`)
+  }
+  const r = await ask(`${relay}/pair`, { method: 'POST' })
+  if (!r.ok) throw new Error(`the relay said ${r.status}`)
+  return { relay, ...((await r.json()) as { device: string; secret: string; code: string; app?: string }) }
+}
+
 /** The socket to the relay. Bun's WebSocket at the edge; a fake in the check. */
 export interface Line {
   send(text: string): void
@@ -90,14 +106,21 @@ export function remote(sessions: Sessions, projects: () => Project[], chats?: Ch
   }
 }
 
+/** How often the line says `ping`; the relay's QUIET is two and a half of these. */
+export const BEAT = 20_000
+
 /**
- * Holds the line to the relay open and answers what comes down it. Reconnects on its own, backing off to a
- * minute, so a relay deploy or a sleeping laptop costs nothing but the calls made while it was away.
+ * Holds the line to the relay open and answers what comes down it. Reconnects on its own, backing off to 15 s, so a
+ * relay deploy or a sleeping laptop costs nothing but the calls made while it was away. A socket that died in its
+ * sleep never says so: it is given up when the relay has been silent for two heartbeats.
  */
 export class Bridge {
   private line: Line | null = null
   private wait = 1000
   private stopped = false
+  private heard = 0
+  /** The relay answers pings. One from before heartbeats doesn't, and its silence means nothing. */
+  private beats = false
   connected = false
 
   constructor(
@@ -105,22 +128,50 @@ export class Bridge {
     private answer: (verb: string, body: unknown) => Promise<unknown>,
     private open: Dial = dial,
     private later: (fn: () => void, ms: number) => void = (fn, ms) => void setTimeout(fn, ms),
+    private now: () => number = Date.now,
   ) {
     this.connect()
+    this.beat()
+  }
+
+  private beat() {
+    if (this.stopped) return
+    const silent = this.now() - this.heard
+    if (this.connected ? this.beats && silent > 2 * BEAT : this.line && silent > 2 * BEAT) this.drop(this.line!, 0)
+    else if (this.connected) this.line!.send('ping')
+    this.later(() => this.beat(), BEAT)
+  }
+
+  /** Done with this socket, whether or not it ever says it closed. */
+  private drop(line: Line, wait: number) {
+    if (this.line !== line || this.stopped) return
+    this.line = null
+    this.connected = false
+    line.close()
+    this.later(() => this.connect(), wait)
   }
 
   private connect() {
     if (this.stopped) return
     const url = `${this.pairing.relay.replace(/^http/, 'ws').replace(/\/$/, '')}/connect?device=${this.pairing.device}`
     const line = (this.line = this.open(url, this.pairing.secret))
-    line.onopen = () => ((this.connected = true), (this.wait = 1000))
+    this.heard = this.now()
+    line.onopen = () => {
+      if (this.line !== line) return line.close()
+      this.connected = true
+      this.wait = 1000
+      this.heard = this.now()
+      line.send('ping')
+    }
     line.onclose = () => {
+      if (this.line !== line) return
       this.connected = false
-      if (this.line !== line || this.stopped) return
-      this.later(() => this.connect(), this.wait)
-      this.wait = Math.min(this.wait * 2, 60_000)
+      this.drop(line, this.wait)
+      this.wait = Math.min(this.wait * 2, 15_000)
     }
     line.onmessage = async e => {
+      if (this.line === line) this.heard = this.now()
+      if (e.data === 'pong') return void (this.beats = true)
       let m: { id?: string; verb?: string; body?: unknown }
       try {
         m = JSON.parse(String(e.data))

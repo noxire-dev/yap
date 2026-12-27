@@ -40,6 +40,8 @@ A verb, a field or a message shape lives in all of these. Before finishing, say 
 - `bun run check` prints `all checks passed`: `src/crew.check.ts` (behaviour), `src/repo.check.ts` (this file's
   surface rules: every verb in the spec and the SDK, every MCP tool in the spec, every usage line runnable,
   `hooks/yap.sh` LF), and `tsc`. CI runs the same on every push and PR (`.github/workflows/check.yml`).
+- After a change under `relay/` or in `src/bridge.ts`: `cd relay && bun run check`, the relay in workerd with the
+  real Bridge, about 10 s. Rinai's own relay ships with `bun run deploy:rinai`; `wrangler.jsonc` is everyone else's.
 - A new surface rule that a file can show goes in `src/repo.check.ts`, not only in this list.
 - Proof fits the bug: logic, state or storage gets a failing case first. A new verb or field gets a case that goes
   through the `/yap` handler (`local(reg)`), not only `Sessions` directly.

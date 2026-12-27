@@ -80,7 +80,8 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3). |
-| `yap pair <relay>` / `yap unpair` / `yap bridge` | Let a web client reach this machine through a relay, take that back, or check the line. |
+| `yap pair [<relay>]` / `yap unpair` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default), take that back for all of them, or check the line. |
+| `yap startup [on\|off]` | Whether yap starts when you log in (Windows). `yap pair` turns it on. |
 | `yap note <text>` / `yap notes` | Pin a note on this repo's board, or read it. `--replaces <id>` takes the note it supersedes down in the same step, `-d <id>` takes one down. |
 | `yap help` | Every command; `yap <command> --help` prints the lines about one. An unknown command is one line and exit 1. |
 | `yap` | The crew's board. Closing it leaves the crew running. |
@@ -177,13 +178,17 @@ session would show up twice.
 
 A web client can reach this machine through a relay, so a site like Rinai can start agents on your own computer
 under your own Claude sign-in. The daemon dials out; nothing listens on the internet. The relay is `relay/`, a
-Cloudflare Worker: `cd relay && bun install && bunx wrangler deploy` puts it on your account.
+Cloudflare Worker: Rinai runs one, and `cd relay && bun install && bunx wrangler deploy` puts one on your account.
 
 ```
-yap pair https://yap-relay.<you>.workers.dev   # prints a one-time code for the web client
+yap pair                                       # opens Rinai with a one-time code; run it again for another browser
+yap pair https://yap-relay.<you>.workers.dev   # or through your own relay
 yap bridge                                     # paired, and connected?
 yap unpair                                     # every web client's token stops working
 ```
+
+The line comes back by itself after sleep, a network change or a relay deploy, and on Windows yap starts when you log
+in once you have paired (`yap startup off` stops that).
 
 A paired client can list your registered projects and their sessions (with what each is doing), read and pin
 notes, message sessions, spawn background ones and follow them live, read your inbox (what sessions said to you

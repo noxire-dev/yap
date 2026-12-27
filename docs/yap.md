@@ -284,11 +284,18 @@ message: only hashes of the machine's secret, its pairing code and the tokens it
 
 ### Pairing
 
-1. `yap pair <relay>` asks the relay for a machine id, a secret and a pairing code. The daemon keeps the id and
-   secret in `~/.yap/bridge.json` and connects. The command prints `<device>.<code>`.
+1. `yap pair [<relay>]` (Rinai's, `https://yap.rinai.dev`, when none is named) asks the relay for a machine id, a
+   secret and a pairing code. The daemon keeps the id and secret in `~/.yap/bridge.json` and connects. The command
+   prints `<device>.<code>`, and when the relay names a web client (`app`) it opens `<app>#pair=<device>.<code>`. The
+   client shows what the link would connect and claims the code only on a click: a link from somebody else would
+   connect the browser to their machine. A machine the relay already knows gets one more code with `POST /code` and
+   stays the same machine, so the browsers already connected stay connected.
 2. The user enters that string in the web client, which trades it for a token: `POST /claim {device, code}`
    answers `{ "token" }`. A code works once, within ten minutes and five guesses.
 3. `yap unpair` deletes the machine on the relay; every token it issued stops working.
+
+On Windows, pairing also starts yap at login (a value named `yap` under the user's `Run` key), because a page can only
+reach a daemon that runs; `yap startup off` and `yap unpair` take it out.
 
 The local API token never leaves the machine.
 
@@ -296,7 +303,8 @@ The local API token never leaves the machine.
 
 | Call | Auth | |
 |---|---|---|
-| `POST /pair` | none | `{ device, secret, code }` for a new machine |
+| `POST /pair` | none | `{ device, secret, code, app? }` for a new machine |
+| `POST /code` | `Bearer <secret>` | `{device}` → `{ code, app? }`, for one more browser |
 | `POST /claim` | none | `{device, code}` → `{ token }` |
 | `GET /connect?device=<id>` | `Bearer <secret>` | the machine's WebSocket; a reconnect replaces the old one |
 | `POST /d/<device>/<verb>` | `Bearer <token>` | one remote verb, JSON body; the machine's answer, or 503 offline, 504 no answer in 25 s |
@@ -305,6 +313,11 @@ The local API token never leaves the machine.
 
 Down the socket the relay sends `{ id, verb, body }`; the machine answers `{ id, answer }` or `{ id, error }`
 (a 400 to the caller, or the `status` the machine sent with it).
+
+The machine sends the text `ping` every 20 seconds and the relay answers `pong` without waking up. A machine that hears
+nothing for two of them dials again, since a socket that died while a laptop slept never says so. The relay treats a
+machine that pinged once and then stopped for 50 seconds as offline, and answers a call at once with 503 when the
+machine leaves in the middle of it.
 
 Errors are `{ "error": "<why>" }` with a status: 400 a bad call (unknown verb or project, a wrong field), 401 a
 bad secret or token, 403 a wrong or used pairing code, 404 no such device, 429 too many background sessions

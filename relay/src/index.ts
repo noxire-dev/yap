@@ -7,6 +7,7 @@ import { DurableObject } from 'cloudflare:workers'
  * project, session or message: only hashes of the machine's secret, its pairing code and the tokens it issued.
  *
  *   POST   /pair                      the daemon asks for a machine id, a secret and a pairing code
+ *   POST   /code      {device}        a paired daemon asks, with its secret, for a code for one more browser
  *   POST   /claim     {device, code}  a web client trades the code for a token, once, within ten minutes
  *   GET    /connect                   the daemon's WebSocket, with its secret
  *   POST   /d/<device>/<verb>         a web client's call, with its token
@@ -18,6 +19,8 @@ import { DurableObject } from 'cloudflare:workers'
 
 interface Env {
   DEVICE: DurableObjectNamespace<Device>
+  /** The web client's page that takes a pairing code after `#pair=`, if this relay serves one. */
+  APP?: string
 }
 
 const PAIRING = 10 * 60_000
@@ -25,6 +28,8 @@ const PAIRING = 10 * 60_000
 const TRIES = 5
 /** How long a web call waits for the machine to answer. */
 const WAIT = 25_000
+/** The daemon says `ping` every 20 s (BEAT in src/bridge.ts). One that did and then went quiet this long is gone. */
+const QUIET = 50_000
 
 const random = (bytes: number) => [...crypto.getRandomValues(new Uint8Array(bytes))].map(b => b.toString(16).padStart(2, '0')).join('')
 const hash = async (s: string) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)))].map(b => b.toString(16).padStart(2, '0')).join('')
@@ -34,10 +39,12 @@ const CORS = { 'access-control-allow-origin': '*', 'access-control-allow-headers
 
 export class Device extends DurableObject<Env> {
   /** Calls waiting for the machine's answer. In memory: a call in flight keeps this object awake. */
-  private waiting = new Map<string, (answer: { status: number; body: unknown }) => void>()
+  private waiting = new Map<string, { ws: WebSocket; done: (answer: { status: number; body: unknown }) => void }>()
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env)
+    // Answered by the runtime, so a heartbeat never wakes this object.
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'))
     ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)')
       ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS token (hash TEXT PRIMARY KEY, at INTEGER)')
@@ -55,9 +62,34 @@ export class Device extends DurableObject<Env> {
   async pair(secret: string, code: string) {
     if (this.get('secret')) throw new Error('taken')
     this.set('secret', await hash(secret))
+    await this.offer(code)
+  }
+
+  private async offer(code: string) {
     this.set('code', await hash(code))
     this.set('expires', String(Date.now() + PAIRING))
     this.set('tries', '0')
+  }
+
+  /** A code for one more browser; the tokens already out keep working. */
+  async another(secret: string, code: string) {
+    if (!this.get('secret') || (await hash(secret)) !== this.get('secret')) return false
+    await this.offer(code)
+    return true
+  }
+
+  /**
+   * The machine's socket. A reconnect closes the one before it, but a machine that slept never answers that close, so
+   * the dead one can still be listed: only an open socket counts, and one that stopped its heartbeat does not.
+   */
+  private line() {
+    return this.ctx
+      .getWebSockets()
+      .filter(ws => {
+        const beat = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime()
+        return ws.readyState === WebSocket.OPEN && (!beat || Date.now() - beat < QUIET)
+      })
+      .at(-1)
   }
 
   /** The code works once, and only within TRIES guesses. */
@@ -100,14 +132,14 @@ export class Device extends DurableObject<Env> {
 
     const t = await hash(bearer(req))
     if (!this.ctx.storage.sql.exec('SELECT 1 FROM token WHERE hash = ?', t).toArray().length) return fail(401, 'not paired with this device')
-    const ws = this.ctx.getWebSockets()[0]
+    const ws = this.line()
     if (!ws) return fail(503, 'the machine is offline')
     const verb = url.pathname.split('/').pop()!
     const body = await req.json().catch(() => ({}))
     const id = random(8)
     const answer = await new Promise<{ status: number; body: unknown }>(resolve => {
       const timer = setTimeout(() => (this.waiting.delete(id), resolve({ status: 504, body: { error: 'the machine did not answer' } })), WAIT)
-      this.waiting.set(id, a => (clearTimeout(timer), resolve(a)))
+      this.waiting.set(id, { ws, done: a => (clearTimeout(timer), this.waiting.delete(id), resolve(a)) })
       ws.send(JSON.stringify({ id, verb, body }))
     })
     return Response.json(answer.body, { status: answer.status })
@@ -120,10 +152,17 @@ export class Device extends DurableObject<Env> {
     } catch {
       return
     }
-    const done = m.id ? this.waiting.get(m.id) : undefined
-    if (!done) return
-    this.waiting.delete(m.id!)
-    done(m.error ? { status: m.status ?? 400, body: { error: m.error } } : { status: 200, body: m.answer ?? {} })
+    const call = m.id ? this.waiting.get(m.id) : undefined
+    call?.done(m.error ? { status: m.status ?? 400, body: { error: m.error } } : { status: 200, body: m.answer ?? {} })
+  }
+
+  /** Its answers can't come any more: say so now, not after WAIT. */
+  webSocketClose(ws: WebSocket) {
+    for (const c of [...this.waiting.values()]) if (c.ws === ws) c.done({ status: 503, body: { error: 'the machine went offline' } })
+  }
+
+  webSocketError(ws: WebSocket) {
+    this.webSocketClose(ws)
   }
 }
 
@@ -149,7 +188,14 @@ async function route(req: Request, env: Env): Promise<Response> {
     const secret = random(32)
     const code = random(4)
     await env.DEVICE.getByName(device).pair(secret, code)
-    return Response.json({ device, secret, code })
+    return Response.json({ device, secret, code, app: env.APP })
+  }
+
+  if (req.method === 'POST' && url.pathname === '/code') {
+    const b = (await req.json().catch(() => ({}))) as { device?: string }
+    if (!/^[0-9a-f]{16}$/.test(b.device ?? '')) return fail(400, 'no such device')
+    const code = random(4)
+    return (await env.DEVICE.getByName(b.device!).another(bearer(req), code)) ? Response.json({ code, app: env.APP }) : fail(401, 'wrong secret')
   }
 
   if (req.method === 'POST' && url.pathname === '/claim') {

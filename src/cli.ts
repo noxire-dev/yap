@@ -5,6 +5,8 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SETTINGS, type Settings, build, dir, home, settings, url, version } from './env'
 import { STALE, ago } from './sessions'
+import { login, startCommand } from './startup'
+import { pair } from './bridge'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
 
 const USAGE = `yap                 open the board (starts the daemon if it isn't running)
@@ -33,7 +35,10 @@ yap mcp             yap as an MCP server on stdio, for agents without hooks (Cod
 yap config [<key> [<value>]]  yap's settings: spawns, how many background sessions run at once (3)
 yap handoffs [trusted|ask]  whether an agent acts on another session's handoff of work you started (trusted,
                     confirmed on the desktop) or asks you first (ask, the default)
-yap pair <relay>     pair this machine with a YAP relay, so a web client can reach it; prints the pairing code
+yap pair [<relay>]   let one more browser reach this machine, through Rinai's relay or your own: opens the page to
+                    connect, and prints the code. Browsers already connected stay connected. On Windows yap then
+                    starts when you log in, so the machine is there when you open the page
+yap startup [on|off]  whether yap starts when you log in (Windows)
 yap unpair           forget the pairing, here and on the relay: every web client's token stops working
 yap bridge           whether this machine is paired, and connected
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
@@ -492,15 +497,34 @@ try {
     const r = await api.send('POST', '/yap/spawn', { session: me, cwd: target(), text: rest.join(' '), agent: codex ? 'codex' : undefined, skills })
     console.log(`started @${r.id} in the background. It is a peer: \`yap say '@${r.id}'\` reaches it. Its last word comes ${me ? 'to this session when it finishes' : 'back in `yap spawns`'}.`)
   } else if (cmd === 'pair') {
-    const relay = String(rest[0] ?? '').replace(/\/$/, '')
+    const relay = String(rest[0] ?? 'https://yap.rinai.dev').replace(/\/$/, '')
     if (!/^https?:\/\//.test(relay)) throw new Error('yap pair <relay url>, like https://relay.example.com')
-    const r = await fetch(`${relay}/pair`, { method: 'POST' })
-    if (!r.ok) throw new Error(`the relay said ${r.status}`)
-    const { device, secret, code } = (await r.json()) as { device: string; secret: string; code: string }
-    writeFileSync(join(home, 'bridge.json'), JSON.stringify({ relay, device, secret }), { mode: 0o600 })
+    const file = join(home, 'bridge.json')
+    const { code, app, ...pairing } = await pair(relay, existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null)
+    writeFileSync(file, JSON.stringify(pairing), { mode: 0o600 })
     await daemon()
     await api.send('POST', '/api/bridge')
-    console.log(`paired with ${relay}. Enter this code where you connect, within ten minutes; it works once:\n\n  ${device}.${code}\n\nWhoever holds it can start agents in your registered projects and message their sessions. \`yap unpair\` takes that back.`)
+    let up = false
+    for (let i = 0; i < 50 && !up; i++) (up = !!(await api.get<{ connected?: boolean }>('/api/bridge')).connected) || (await Bun.sleep(100))
+    // A daemon with a home of its own is somebody's experiment, not what this person wants at login.
+    const atLogin = !process.env.YAP_HOME && !!login()?.set(startCommand())
+    const whole = `${pairing.device}.${code}`
+    const link = app && /^https?:\/\/[^\s"]+$/.test(app) ? `${app}#pair=${whole}` : null
+    // Only for a person at a terminal: a script or an agent that pairs gets the link to pass on.
+    if (link && process.stdout.isTTY) Bun.spawn(process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', link] : [process.platform === 'darwin' ? 'open' : 'xdg-open', link], { stdio: ['ignore', 'ignore', 'ignore'] }).unref()
+    console.log(
+      `${up ? `connected to ${relay}` : `paired with ${relay}, but the line is not up yet; \`yap bridge\` says when it is`}.\n\n` +
+        `${link ? `Open this in the browser you want to use, within ten minutes; it works once:\n\n  ${link}\n\nOr enter the code there` : 'Enter this code where you connect, within ten minutes; it works once'}:\n\n  ${whole}\n\n` +
+        `Whoever holds it can start agents in your registered projects and message their sessions. \`yap unpair\` takes that back.` +
+        (atLogin ? '\nyap now starts when you log in; `yap startup off` stops that.' : ''),
+    )
+  } else if (cmd === 'startup') {
+    const l = login()
+    if (!l) throw new Error('only on Windows for now; elsewhere, run `yap start` from your own login script')
+    if (rest[0] && !['on', 'off'].includes(rest[0])) throw new Error('yap startup [on|off]')
+    if (rest[0] === 'on' && !l.set(startCommand())) throw new Error("couldn't write the login entry")
+    if (rest[0] === 'off' && l.get()) l.set(null)
+    console.log(l.get() ? 'yap starts when you log in' : 'yap does not start when you log in. `yap startup on` makes it')
   } else if (cmd === 'unpair') {
     const file = join(home, 'bridge.json')
     let p: { relay: string; device: string; secret: string } | null = null
@@ -510,6 +534,7 @@ try {
     if (!p) throw new Error('this machine is not paired')
     const r = await fetch(`${p.relay}/d/${p.device}`, { method: 'DELETE', headers: { authorization: `Bearer ${p.secret}` } }).catch(() => null)
     rmSync(file)
+    if (!process.env.YAP_HOME && login()?.get()) login()!.set(null)
     if (await running()) await api.send('POST', '/api/bridge')
     console.log(r?.ok ? `unpaired from ${p.relay}` : `forgot the pairing here; the relay ${r ? `said ${r.status}` : "couldn't be reached"}, so tokens it issued may still be stored there, with nothing to reach`)
   } else if (cmd === 'bridge') {

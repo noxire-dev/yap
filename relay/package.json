@@ -4,7 +4,9 @@
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy"
+    "deploy": "wrangler deploy",
+    "deploy:rinai": "wrangler deploy -c wrangler.rinai.jsonc",
+    "check": "bun relay.check.ts"
   },
   "devDependencies": {
     "wrangler": "^4.0.0"
