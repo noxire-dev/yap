@@ -1,5 +1,8 @@
 // The window without a yap behind it: /app?demo=<scene>, for pictures and for trying a change. Scenes: day, first,
-// ready, loading, stopped, out, line, failed, forty, long, offer, late. Nothing here runs unless the address asks.
+// ready, bare (no agent installed), refuses (an agent that won't start), queued, gone (agents that leave as they are
+// read), again (yap starts again), loading, stopped, out, line, forty, long, late. In the box for a project's path,
+// "gone", "file" and "plain" in it are no folder, a file and a folder without history. Nothing here runs unless the
+// address asks.
 const now = Date.parse('2026-12-28T14:32:00')
 const m = n => now - n * 60_000
 let id = 0
@@ -8,13 +11,14 @@ let asks = 0
 const q = text => ({ id: `q${++asks}`, text })
 
 const day = () => [
-  agent('waiting', 'Move sign-in to the new store', 'shop', '', 6, { kind: 'spawn', asks: [q('Old sign-ins are still in the first table. Drop them when the new one is in, or keep them for a month?')] }),
+  agent('waiting', 'Move sign-in to the new store', 'shop', '', 6, { kind: 'spawn', asks: [q('Old sign-ins are still in the first table. Drop them when the new one is in, or keep them until **27 Jan**?')] }),
   agent('failed', 'Tighten the relay’s rate limit', 'relay', 'bun run check ended with 1: relay.check.ts, a second line is refused', 22, { task: 214 }),
   agent('working', 'Drag a card between columns on touch', 'shop', 'Edit client/board-order.ts', 11, { task: 231 }),
-  agent('working', 'Why is the first paint slow on the landing?', 'website', 'Reading the waterfall: the film’s poster loads before the type', 3),
+  agent('working', 'Why is the first paint slow on the landing?', 'website', 'Reading the **waterfall**: the film’s `poster` loads before the type', 3),
   agent('working', 'design-system', 'website', 'Changed src/demo.css', 48, { kind: 'session' }),
   agent('idle', 'Session 4b431a2d', 'notes', '', 35, { kind: 'session' }),
   agent('idle', 'Give the weekly digest a quieter subject line', 'shop', 'I changed the subject and left the preview text. Want that shorter too?', 54, { task: 219 }),
+  agent('stopped', 'Rewrite the import in one pass', 'relay', 'Stopped from the yap window.', 75, { kind: 'spawn' }),
   agent('done', 'Retry a lost connection without losing the draft', 'shop', 'The draft survives now, and a test covers it.', 130, { task: 208 }),
 ]
 const FAILS = ['npm test ended with 1: 3 of 412 failed', 'The turn ended with an error', 'Could not make its copy: the disk is full']
@@ -57,6 +61,21 @@ const EVENTS = [
   ['text', 'The tests pass. One thing is left: the lifted card sits under the finger, so I’m moving it up a little.'],
   ['tool', 'Edit client/board-order.ts'],
 ]
+const STOPPED = [
+  ['you', 'The import reads every file twice. Make it one pass.'],
+  ['tool', 'Read src/import.ts'], ['tool', 'Read src/import.check.ts'],
+  ['you', 'Leave the old flag in for now.'],
+  ['tool', 'Edit src/import.ts'],
+  ['error', 'Stopped from the yap window.'],
+]
+const AGENTS = [
+  { id: 'claude', name: 'Claude Code', models: [{ id: 'default', name: 'Default' }, { id: 'opus', name: 'Opus' }, { id: 'sonnet', name: 'Sonnet' }, { id: 'haiku', name: 'Haiku' }], efforts: ['low', 'medium', 'high'] },
+  { id: 'codex', name: 'Codex', models: [{ id: 'gpt-6.2-sol', name: 'GPT-6.2-Sol' }, { id: 'gpt-6-luna', name: 'GPT-6-Luna' }], efforts: ['low', 'medium', 'high'] },
+]
+const wait = ms => new Promise(done => setTimeout(done, ms))
+const no = (code, error = code, status = 400) => {
+  throw Object.assign(new Error(error), { code, status })
+}
 const FAILED = [
   ['you', 'The relay lets one browser open as many lines as it likes. Four is enough.'],
   ['tool', 'Read relay/worker.ts'], ['tool', 'Edit relay/worker.ts'], ['tool', 'Bash cd relay && bun run check'],
@@ -77,22 +96,62 @@ export function play(scene) {
   }
   const events = f => f.map(([kind, text], i) => ({ n: i + 1, at: m(20 - i), kind, text }))
   const one = a => ({
-    branch: a.kind === 'chat' ? `yap/${a.task ?? 'chat'}-${a.id}` : null, pr: a.state === 'done' ? { number: 341, url: 'https://github.com/acme/shop/pull/341' } : null, model: '', queued: null,
+    branch: a.kind === 'chat' ? `yap/${a.task ?? 'chat'}-${a.id}` : null, pr: a.state === 'done' ? { number: 341, url: 'https://github.com/acme/shop/pull/341' } : null, model: '', queued: scene === 'queued' && a.kind === 'chat' && a.state === 'working' ? 'Leave the desktop alone: only touch needs this.' : null,
     run: a.task === 231 ? { state: 'running', url: 'http://localhost:5174/' } : null, files: a.kind === 'session' ? ['src/demo.css', 'src/plane.js', 'src/index.astro', 'public/archivo.woff2'] : [],
-    can: { say: true, stop: a.state === 'working' || a.state === 'waiting', folder: true }, events: events(a.state === 'failed' ? FAILED : EVENTS), ...a,
+    can: { say: a.kind !== 'spawn' || ['working', 'waiting'].includes(a.state), stop: a.state === 'working' || a.state === 'waiting', folder: true }, events: events(a.said ?? (a.state === 'failed' ? FAILED : a.state === 'stopped' ? STOPPED : EVENTS)), ...a,
   })
   return {
     now,
-    listen: (_, tell) => ['stopped', 'out'].includes(scene) && setTimeout(() => tell(scene === 'out' ? 'out' : 'off'), 150),
+    listen(refresh, tell) {
+      if (['stopped', 'out'].includes(scene)) setTimeout(() => tell(scene === 'out' ? 'out' : 'off'), 150)
+      if (scene === 'again') setTimeout(() => ((data.startedAt = now), refresh()), 1500)
+      if (scene === 'gone') setTimeout(() => ((data.agents = data.agents.filter(a => a.state === 'waiting')), refresh()), 1500)
+    },
     async call(method, path, body) {
       if (scene === 'loading') return new Promise(() => {})
       if (scene === 'out') throw new Error('out')
       if (path === 'app') return structuredClone(data)
       if (path === 'browsers/offer') return { link: 'https://rinai.dev/#pair=x', code: 'k7f2m9qa.4821-6630.Zk3vQ0x8yWJm5T1rBn6sLhC2dPgEuA9fVtXoKi7RqMw', until: now + (scene === 'late' ? 41_000 : 583_000) }
-      if (path.startsWith('agents/') && method === 'GET') return one(data.agents.find(a => a.id === path.split(/[/?]/)[2]) ?? data.agents[0])
+      if (path === 'agents/options') return wait(250).then(() => ({ agents: scene === 'bare' ? [] : AGENTS }))
+      if (path === 'agents') {
+        await wait(900)
+        if (scene === 'refuses') no('', 'Claude Code is not signed in. Open it in a terminal once, sign in, and start this again.')
+        const a = agent('working', body.text.split('\n')[0].slice(0, 80), body.project, '', 0, { said: [['you', body.text]] })
+        data.agents = [...data.agents, a]
+        return { kind: 'chat', id: a.id }
+      }
+      const it = path.startsWith('agents/') && data.agents.find(a => a.id === path.split(/[/?]/)[2])
+      if (path.startsWith('agents/') && !it) no('', 'That agent is gone.', 404)
+      if (it && method === 'GET') {
+        const all = one(it)
+        return { ...all, events: all.events.filter(e => e.n > Number(path.split('after=')[1] ?? 0)) }
+      }
+      if (/\/(stop|unqueue)$/.test(path)) {
+        const { queued } = one(it)
+        if (scene === 'queued') scene = 'day'
+        if (path.endsWith('/stop')) data.agents = data.agents.map(a => (a === it ? { ...a, state: 'stopped', at: now } : a))
+        return { queued, images: [] }
+      }
+      if (path === 'projects') {
+        await wait(200)
+        if (/gone/.test(body.path)) no('no_folder')
+        if (/file/.test(body.path)) no('not_folder')
+        if (/plain/.test(body.path) && !body.init) no('no_history')
+        const p = project(data.projects.length + 1, body.path.split(/[\\/]/).filter(Boolean).at(-1), body.path)
+        data.projects = [...data.projects, p]
+        return p
+      }
+      if (path === 'projects/forget') {
+        await wait(1500)
+        const stopped = data.agents.filter(a => a.project === body.name && a.kind !== 'session' && ['waiting', 'working'].includes(a.state)).length
+        data.projects = data.projects.filter(p => p.name !== body.name)
+        data.agents = data.agents.filter(a => a.project !== body.name)
+        return { stopped }
+      }
+      if (path.startsWith('projects/') && body?.gate !== undefined) await wait(1500), no('declined')
       if (path.endsWith('/say') && body.re) data.agents = data.agents.map(a => (a.asks.some(x => x.id === body.re) ? { ...a, asks: a.asks.filter(x => x.id !== body.re), state: a.asks.length > 1 ? 'waiting' : 'working', doing: 'Read your answer', at: now } : a))
       if (path === 'settings') for (const [k, v] of Object.entries(body)) k === 'login' ? (data.login = v) : (data.settings[k] = v)
-      if (method === 'DELETE') data.browsers = data.browsers.filter(b => b.id !== path.split('/')[1])
+      if (method === 'DELETE' && path !== 'browsers/offer') data.browsers = data.browsers.filter(b => b.id !== path.split('/')[1])
       return {}
     },
   }

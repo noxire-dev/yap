@@ -83,14 +83,14 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`). |
 | `yap pair [<relay> [<page>]]` / `yap unpair [<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default), take that back for all of them or one, or check the line and list them. |
 | `yap startup [on\|off]` | Whether yap starts when you log in (Windows). `yap pair` turns it on. |
-| `yap app [<agent>]` | yap's window: every agent on this computer, the ones waiting for your answer first, with your projects, the connected browsers and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
+| `yap app [<agent>]` | yap's window: every agent on this computer, the ones waiting for your answer first, a button to start one, your projects, the connected browsers and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
 | `yap tray` / `yap quit` | yap's icon by the clock (Windows): it starts yap, brings it back when it stops, and says when an agent needs you. Quit ends both; it takes `--yes` while agents are working. |
 | `yap note <text>` / `yap notes` | Pin a note on this repo's board, or read it. `--replaces <id>` takes the note it supersedes down in the same step, `-d <id>` takes one down. |
 | `yap help` | Every command; `yap <command> --help` prints the lines about one. An unknown command is one line and exit 1. |
 | `yap` | The crew's board. Closing it leaves the crew running. |
 | `yap status` | Print every project's rail and exit. |
 | `yap start` / `yap stop` | Daemon in the background. Stopping kills running agents and requeues their tickets. |
-| `yap forget [name]` | Take this repo's project, or the named one, off the board. Refused while tickets are queued or running. Its name stays with its folder: another folder of that name becomes `<name>-2`. |
+| `yap forget [name]` | Take this repo's project, or the named one, off the board. Refused while tickets are queued or running. Agents yap runs there are stopped, and the question says how many. Its name stays with its folder: another folder of that name becomes `<name>-2`. |
 | `yap serve` | Daemon in the foreground. |
 
 State lives in `~/.yap` (`YAP_HOME`): the database, worktrees, and `daemon.log`. The daemon listens on

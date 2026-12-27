@@ -9,7 +9,8 @@ export function h(tag, props, ...kids) {
     if (k === 'key') el._key = v
     else if (k === 'hue') el.style.setProperty('--hue', v)
     else if (k === 'value') el.value = v
-    else if (k.startsWith('on')) (el._on ??= {})[k] = el[k] = v
+    // A handler that answers false would call off the key or the click it heard.
+    else if (k.startsWith('on')) (el._on ??= {})[k] = el[k] = e => void v(e)
     else el.setAttribute(k, v === true ? '' : v)
   }
   for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false && kid !== '') el.append(kid instanceof Node ? kid : typeof kid === 'function' ? kid() : String(kid))

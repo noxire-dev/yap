@@ -4,12 +4,13 @@ import { icon } from './dom.js'
 const Y = 'M2 3h4v4h4V3h4v7l-4 4H5.6l4-4H2z'
 const MOUTH = 'M2 3h4v6h4V3h4v11H2z'
 
-/** An agent's state by shape first: empty, a word held, a word out, turned over, closed. */
+/** An agent's state by shape first: empty, a word held, a word out, turned over, closed with a tick or a stop. */
 const STATE = {
   idle: `<path d="${MOUTH}"/>`,
   working: `<path d="${MOUTH}"/><path class="word" d="M7 3h2v5H7z"/>`,
   waiting: `<path d="${MOUTH}"/><path class="word" d="M7 0h2v7H7z"/>`,
   failed: '<path d="M2 14h4V8h4v6h4V3H2z"/>',
+  stopped: '<path fill-rule="evenodd" d="M2 3h12v11H2zM6 6.5v4h4v-4z"/>',
   done: '<path fill-rule="evenodd" d="M2 3h12v11H2zM7 11.6l5-5L10.7 5.3 7 9 5.3 7.3 4 8.6z"/>',
 }
 export const state = (s, cls = '') => icon(STATE[s], `state ${s} ${cls}`)

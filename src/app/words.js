@@ -58,3 +58,7 @@ export function prose(text) {
   }
   return out
 }
+
+/** One line of what it says, as plain words: the marks go, what they marked stays. */
+export const bare = text =>
+  (text ?? '').replace(/^\s*(?:#{1,6}|[-*>]|\d+[.)])\s+/, '').replace(/\[([^\]]+)\]\(https?:[^\s)]*\)/g, '$1').replace(/(^|[\s(])\*\*(\S(?:.*?\S)?)\*\*(?=$|[\s).,:;!?…])/g, '$1$2').replace(/(^|\s)\*\*(?=\w)/g, '$1').replace(/`/g, '')
