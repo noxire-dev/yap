@@ -1,18 +1,21 @@
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { Agents, ClaudeCli, CodexCli } from './agent'
+import { Agents, ClaudeCli, CodexCli, remembered } from './agent'
 import { Crew } from './crew'
-import { build, dir, home, port, settings, url, version } from './env'
+import { build, dir, home, port, setSettings, settings, url, version } from './env'
 import { Rinai } from './rinai'
 import { PROTOCOL, Sessions } from './sessions'
 import { ALL, events, local } from './wire'
 import { SqliteStore } from './store'
-import { Bridge, remote, type Pairing } from './bridge'
+import { Links, remote } from './bridge'
 import { Chats } from './chat'
 import { Dialog } from './dialog'
 import { AnyPanes, Herdr, HerdrCore } from './herdr'
+import { login } from './startup'
+import { loginCommand, trayOn } from './tray'
+import { Desk, Doors, browse, computer, page, pickFolder, reveal } from './window'
 import { LocalWorkspace } from './workspace'
 
 mkdirSync(home, { recursive: true })
@@ -52,20 +55,31 @@ watch()
 setInterval(watch, 60_000)
 const sessions = new Sessions(ws, store, Date.now, new AnyPanes([new HerdrCore(), new Herdr()]), new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
 
-// The remote bridge, when `yap pair` left a pairing: one line out to the relay, answering what may be done from
-// the web. Reloaded by `yap pair` and `yap unpair`.
+// The browsers `yap pair` let in, and the one line out to the relay they come through.
 const pairingFile = join(home, 'bridge.json')
-const answerRemote = remote(sessions, () => store.projects(), new Chats(new ClaudeCli(), ws, home, store))
+const chats = new Chats(new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), ws, home, store, undefined, undefined, { agents: remembered(), tracker: new Rinai(), folder: reveal })
+// Asked for now, so the first browser to say hello doesn't wait for it.
+void chats.agents()
+// Apps running in worktrees end with yap: Windows does it by itself, elsewhere the exit handler needs an exit.
+if (process.platform !== 'win32') for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => process.exit(0))
+const answerRemote = remote(sessions, () => store.projects(), chats)
 const answerLocal = local(sessions)
-let bridge: Bridge | null = null
-function rebridge() {
-  bridge?.stop()
-  bridge = null
-  try {
-    bridge = new Bridge(JSON.parse(readFileSync(pairingFile, 'utf8')) as Pairing, answerRemote)
-  } catch {}
-}
-rebridge()
+const browsers = new Links({
+  file: {
+    load: () => (existsSync(pairingFile) ? readFileSync(pairingFile, 'utf8') : null),
+    // Whole or not at all: it holds the browsers' keys.
+    save: text => {
+      if (text === null) return rmSync(pairingFile, { force: true })
+      writeFileSync(`${pairingFile}.new`, text, { mode: 0o600 })
+      renameSync(`${pairingFile}.new`, pairingFile)
+    },
+  },
+  store,
+  answer: answerRemote,
+  name: computer(),
+  on: fn => (chats as { on?: (fn: (thread: string) => void) => unknown }).on?.(fn),
+  changed,
+})
 
 // This server runs shell commands, so a web page must not be able to drive it:
 // refuse anything not addressed to localhost or sent from another origin.
@@ -86,7 +100,22 @@ function foreign(req: Request) {
 const tokenFile = join(home, 'token')
 if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(24).toString('hex'), { mode: 0o600 })
 const token = readFileSync(tokenFile, 'utf8').trim()
-const denied = (req: Request) => foreign(req) || req.headers.get('x-yap-token') !== token
+// The window signs in with a ticket the token bought and may call /api/*, which the hooks are not part of.
+const doors = new Doors(token, port)
+const windowed = (req: Request) => /^\/api\/(?!hook\/)/.test(new URL(req.url).pathname) && doors.knows(req)
+const denied = (req: Request) => foreign(req) || (req.headers.get('x-yap-token') !== token && !windowed(req))
+
+const desk = new Desk(sessions, chats, () => store.projects())
+// The window and the icon show what agents do as they do it, at most twice a second.
+let soon: Timer | undefined
+const stirred = () => void (soon ??= setTimeout(() => ((soon = undefined), ping()), 500))
+sessions.listen(stirred)
+;(chats as { on?: (fn: () => void) => void }).on?.(stirred)
+const startedAt = Date.now()
+let offered: { link: string | null; until: number } | undefined
+// Asking Windows takes a process, and the window asks at every change.
+let atLogin: { at: number; on: boolean } | undefined
+const startsAtLogin = () => (atLogin && Date.now() - atLogin.at < 60_000 ? atLogin : (atLogin = { at: Date.now(), on: !!login()?.get() })).on
 
 type Handler = (req: Request & { params: Record<string, string> }, body: any) => unknown
 
@@ -197,9 +226,77 @@ Bun.serve({
       const q = new URL(req.url).searchParams
       return sessions.spawns(q.get('id') || undefined, Number(q.get('since')) || 0)
     }),
+    // The window (src/app) and what it calls. Its files hold nothing secret; everything it shows comes from /api.
+    '/app': req => (foreign(req) ? new Response('forbidden', { status: 403 }) : page('/app')),
+    '/app/*': req => (foreign(req) ? new Response('forbidden', { status: 403 }) : page(new URL(req.url).pathname)),
+    '/app/in': req => {
+      if (foreign(req)) return new Response('forbidden', { status: 403 })
+      const q = new URL(req.url).searchParams
+      const cookie = doors.enter(q.get('ticket'))
+      const open = q.get('agent')
+      return new Response(null, { status: 303, headers: { location: `/app${open ? `#open=${encodeURIComponent(open)}` : ''}`, 'referrer-policy': 'no-referrer', ...(cookie ? { 'set-cookie': cookie } : {}) } })
+    },
+    '/api/app': api(() => {
+      const { relay, connected, name } = browsers.status()
+      return {
+        version, startedAt, pid: process.pid, name: name || computer(), line: { relay, connected }, browsers: browsers.list(), agents: desk.agents(),
+        projects: store.projects().map(p => ({ setup: '', dev: '', ...p })), settings: settings(), login: startsAtLogin(), tray: trayOn(),
+        // What this computer can't do, the window doesn't offer.
+        system: process.platform,
+      }
+    }),
+    '/api/app/ticket': {
+      POST: api((req, b) => {
+        // The page can't make itself more doors.
+        if (req.headers.get('x-yap-token') !== token) throw Object.assign(new Error('forbidden'), { status: 403 })
+        const agent = typeof b.agent === 'string' && b.agent ? `&agent=${encodeURIComponent(b.agent)}` : ''
+        return { url: `${url}/app/in?ticket=${doors.ticket()}${agent}` }
+      }, true),
+    },
+    '/api/agents/:kind/:id': { GET: api(req => desk.read(req.params.kind, req.params.id, Number(new URL(req.url).searchParams.get('after')) || 0)) },
+    '/api/agents/:kind/:id/say': { POST: api((req, b) => desk.say(req.params.kind, req.params.id, String(b.text ?? ''), typeof b.re === 'string' && b.re ? b.re : undefined)) },
+    '/api/agents/:kind/:id/stop': { POST: api(req => desk.stop(req.params.kind, req.params.id)) },
+    '/api/agents/:kind/:id/folder': { POST: api(req => desk.folder(req.params.kind, req.params.id), true) },
+    // Links open in the browser this person uses and is signed in to: the window has a profile of its own.
+    '/api/app/browse': { POST: api((_, b) => browse(String(b.url ?? '')), true) },
+    // The same as `yap quit`, which takes the icon away first: it would bring yap back.
+    '/api/app/quit': { POST: api(() => void Bun.spawn([process.execPath, join(import.meta.dir, 'cli.ts'), 'quit', '--yes'], { stdio: ['ignore', 'ignore', 'ignore'], detached: true }).unref(), true) },
+    '/api/browsers/open': {
+      POST: api(() => {
+        if (!offered?.link || offered.until < Date.now()) throw new Error('That code has run out. Make a new one.')
+        browse(offered.link)
+      }, true),
+    },
+    '/api/browsers/offer': {
+      // `open`: in the browser this person uses, which the window may not be.
+      POST: api(async (_, b) => {
+        const offer = await browsers.offer(b.relay ? String(b.relay) : undefined, b.page ? String(b.page) : undefined)
+        if (b.open === true && offer.link) browse(offer.link)
+        offered = offer
+        return offer
+      }),
+    },
+    '/api/browsers/:id': { DELETE: api(async req => void (await browsers.remove(req.params.id))) },
+    '/api/settings': {
+      GET: api(() => settings()),
+      PATCH: api((_, b) => {
+        const { login: at, ...rest } = b
+        if (typeof at === 'boolean') {
+          // A yap with a home of its own is somebody's experiment, not what this person wants at login.
+          if (process.env.YAP_HOME) throw new Error('This is a test copy of yap: it leaves your login alone.')
+          const l = login()
+          if (!l) throw new Error('Only on Windows for now.')
+          if (at !== l.get() && !l.set(at ? loginCommand() : null)) throw new Error("Windows didn't take the change.")
+          atLogin = undefined
+        }
+        return setSettings(rest)
+      }),
+    },
+
     '/api/bridge': {
-      GET: api(() => (bridge ? { relay: bridge.pairing.relay, device: bridge.pairing.device, connected: bridge.connected } : {})),
-      POST: api(() => rebridge()),
+      GET: api(() => ({ ...browsers.status(), browsers: browsers.list() })),
+      // `told`: the relay heard it too.
+      DELETE: api(async () => ({ told: await browsers.unpair() })),
     },
     '/api/notes': {
       GET: api(req => sessions.notes(new URL(req.url).searchParams.get('cwd') ?? '')),
@@ -223,10 +320,21 @@ Bun.serve({
 
     // Opening is idempotent: the project for the repo that path sits in, new or not.
     '/api/projects': { POST: api((_, b) => crew.openProject(String(b.path ?? ''), b.init === true)) },
+    // The computer's own folder box, on its screen: open as long as the person takes.
+    '/api/projects/pick': {
+      POST: (req, server) => {
+        server.timeout(req, 0)
+        return api(async () => ({ path: await pickFolder() }), true)(req)
+      },
+    },
+    '/api/projects/:id/folder': { POST: api(req => desk.openProject(Number(req.params.id)), true) },
     '/api/projects/forget': {
       POST: api(async (_, b) => {
         await vouch(`Take ${b.name || b.path} off yap's board, with its goals, tickets and history?`)
-        return crew.forgetProject(String(b.name ?? ''), String(b.path ?? ''))
+        const gone = await crew.forgetProject(String(b.name ?? ''), String(b.path ?? ''))
+        // Nothing can reach its chats any more, so nothing they run may go on.
+        await chats.halt(store.projects().map(p => p.name))
+        return gone
       }),
     },
 
@@ -238,6 +346,7 @@ Bun.serve({
           await vouch(b.gate.trim() ? `Change ${p.name}'s gate to: ${b.gate.trim()}` : `Turn off ${p.name}'s gate? Merged work would no longer be run before the base moves.`)
           patch.gate = b.gate.trim()
         }
+        for (const k of ['setup', 'dev']) if (typeof b[k] === 'string') patch[k] = b[k].trim()
         if (Number.isInteger(b.workers) && b.workers > 0) patch.workers = b.workers
         if (typeof b.running === 'boolean') patch.running = b.running
         store.patchProject(Number(req.params.id), patch)

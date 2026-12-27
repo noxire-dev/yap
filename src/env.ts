@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync, statSync } from 'node:fs'
+import { mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 
@@ -11,6 +11,10 @@ export const url = `http://127.0.0.1:${port}`
 export const SETTINGS = {
   /** Background sessions (`spawn`) that may run at once. Each is a Claude Code session on the user's subscription. */
   spawns: 3,
+  /** What the icon by the clock tells the person: everything, only an agent that asks, or nothing. */
+  notify: 'all' as 'all' | 'asks' | 'off',
+  /** The computer does not sleep while an agent works. */
+  awake: true,
 }
 export type Settings = typeof SETTINGS
 
@@ -21,6 +25,26 @@ export function settings(): Settings {
     saved = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8'))
   } catch {}
   return { ...SETTINGS, ...saved }
+}
+
+/** Changes what `patch` names, by a person's `yap config` or in the window. Throws on a value a setting can't take. */
+export function setSettings(patch: Record<string, unknown>): Settings {
+  const next = { ...settings() }
+  for (const [key, value] of Object.entries(patch)) {
+    if (key === 'spawns') {
+      if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 50) throw new Error('spawns takes a whole number, 1 to 50')
+      next.spawns = value as number
+    } else if (key === 'notify') {
+      if (value !== 'all' && value !== 'asks' && value !== 'off') throw new Error('notify is all, asks or off')
+      next.notify = value
+    } else if (key === 'awake') {
+      if (typeof value !== 'boolean') throw new Error('awake is true or false')
+      next.awake = value
+    } else throw new Error(`no setting ${key}; there are ${Object.keys(SETTINGS).join(', ')}`)
+  }
+  mkdirSync(home, { recursive: true })
+  writeFileSync(join(home, 'config.json'), JSON.stringify(next, null, 2) + '\n')
+  return next
 }
 
 /** This copy of yap: the checkout or plugin install it runs from, and its release. */

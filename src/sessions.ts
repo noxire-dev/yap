@@ -310,6 +310,7 @@ export class Sessions {
   private all = new Map<string, Session>()
   private roots = new Map<string, { top: string; repo: string }>()
   private spawned = new Map<string, Spawn>()
+  private stops = new Map<string, AbortController>()
   private listeners = new Set<(e: YapEvent) => void>()
   private seq = 0
   /** What sessions said to the user, oldest first; `inbox` reads it. */
@@ -806,14 +807,26 @@ export class Sessions {
       this.keep(sp)
       this.emit({ type: 'activity', repo: checkout(s?.repo ?? norm(m.cwd)), spawn: id.slice(0, 8), line })
     }
-    void this.runner.run({ cwd: native(m.cwd), prompt, peer: id, agent: m.agent, onActivity, ...(skills.length ? { skills } : {}) }).then(
+    const stop = new AbortController()
+    this.stops.set(id, stop)
+    void this.runner.run({ cwd: native(m.cwd), prompt, peer: id, agent: m.agent, onActivity, signal: stop.signal, ...(skills.length ? { skills } : {}) }).then(
       r => this.finished(sp, r.ok, r.text),
       e => this.finished(sp, false, String(e?.message ?? e)),
     )
     return { id: id.slice(0, 8) }
   }
 
+  /** End a background session at the person's word; `finished` hears of it as its process goes. */
+  stopSpawn(id: string) {
+    const sp = [...this.spawned.values()].find(sp => sp.id.startsWith(id))
+    const stop = sp && this.stops.get(sp.id)
+    if (!stop) throw new Error(`no background session ${id} is running`)
+    stop.abort()
+  }
+
   private async finished(sp: Spawn, ok: boolean, text: string) {
+    if (this.stops.get(sp.id)?.signal.aborted) [ok, text] = [false, 'Stopped from the yap window.']
+    this.stops.delete(sp.id)
     Object.assign(sp, { done: this.now(), ok, result: text.trim(), name: sp.name || this.all.get(sp.id)?.name || '' })
     this.keep(sp)
     // Its process is gone: a session whose end hook didn't come (or never had one) goes with it.

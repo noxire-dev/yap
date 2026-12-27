@@ -1,22 +1,27 @@
 /**
- * A YAP client for the web side of the relay: one file, no dependencies, runs in a browser, a Worker, Bun or
- * Node 18+. The wire is in docs/yap.md, "Remote".
+ * A yap client for a web page: one file, no imports, runs in a browser, a Worker or Bun. It holds one encrypted
+ * line to the computer; the relay in between carries it and cannot read it. The wire is docs/yap.md, "The line".
  *
- *   const yap = await Yap.claim('https://yap-relay.example.workers.dev', '<device>.<code>')
- *   localStorage.yap = JSON.stringify(yap)          // { relay, device, token }: keep it, the code works once
- *   const { id } = await yap.spawn('app', 'add a retry to fetchUser')
- *   const done = await yap.wait(id)
- *   console.log(done.ok, done.result)
+ *   const saved = await Yap.pair('https://yap.rinai.dev', code, 'Chrome on Windows')   // the code `yap pair` made; once
+ *   localStorage.yap = JSON.stringify(saved)                                           // it holds the key: keep it here
  *
- *   const again = Yap.from(JSON.parse(localStorage.yap))
+ *   const yap = new Yap(JSON.parse(localStorage.yap))
+ *   yap.onStatus(s => show(s))
+ *   document.addEventListener('visibilitychange', () => document.hidden || yap.wake())
+ *   const { thread } = await yap.call('chat', { project: 'app', text: 'why is this slow?' })
+ *   const off = yap.watch('thread', { id: thread, after: 0 }, t => draw(t.events))
  */
 
 export interface Hello {
   protocol: 'yap'
   version: number
   verbs: string[]
-  /** What it can do beyond version 1: `task-chat` is `chat` with a task, `chatDiff` and `chatPr`. */
+  /** What it can do beyond its version: `agents`, `run`, `update`, `queue`, `images`, `held`, and so on */
   extensions?: string[]
+  /** The computer's name. */
+  name?: string
+  /** What is installed there. The first model is the default. */
+  agents?: { id: 'claude' | 'codex'; name: string; models: { id: string; name: string }[]; efforts: string[] }[]
 }
 
 export interface Project {
@@ -24,6 +29,9 @@ export interface Project {
   base: string
   /** The project's Rinai board, `owner/repo`, when it has a GitHub remote. */
   board?: string | null
+  /** The commands that ready a worktree and run the app. Set on the computer only. */
+  setup?: string
+  dev?: string
 }
 
 export interface Session {
@@ -85,11 +93,57 @@ export interface Spawn {
 export interface ChatEvent {
   n: number
   at: number
-  kind: 'you' | 'text' | 'tool' | 'done' | 'error'
+  kind: 'you' | 'text' | 'tool' | 'setup' | 'done' | 'error'
   text: string
 }
 
-export interface ChatRead {
+/** The project's app, run in a thread's worktree. */
+export interface Run {
+  state: 'starting' | 'running' | 'stopped' | 'failed'
+  command: string
+  url: string | null
+  at: number
+  note: string
+}
+
+/** What a thread says of its agent and its worktree. */
+export interface ChatWork {
+  agent?: 'claude' | 'codex'
+  /** The last one asked for, or the agent's own default. */
+  model?: string | null
+  /** Null until one is asked for. */
+  effort?: string | null
+  /** The last turn was for a plan only. */
+  plan?: boolean
+  /** The message waiting for the turn to end well. */
+  queued?: string | null
+  setup?: 'none' | 'running' | 'done' | 'failed'
+  run?: Run | null
+  /** Commits its base has that it lacks. */
+  behind?: number
+}
+
+/** A message to an agent; a new thread when none is named. */
+export interface ChatStart {
+  project: string
+  text: string
+  thread?: string
+  /** A new thread that works in a worktree and branch of its own. Without it, it reads. */
+  edits?: boolean
+  /** A new thread with the Rinai agent for the project's board. */
+  board?: boolean
+  /** With `edits`: the board's task it works on. */
+  task?: number
+  agent?: 'claude' | 'codex'
+  model?: string
+  effort?: string
+  /** This turn plans and changes nothing. */
+  plan?: boolean
+  /** Base64. Four at most, 5 MB each, png, jpeg, webp or gif. */
+  images?: { name: string; type: string; data: string }[]
+}
+
+export interface ChatRead extends ChatWork {
   thread: string
   project: string
   /** The thread's worktree branch when it may edit, else null. */
@@ -115,7 +169,7 @@ export interface ChatDiff {
   uncommitted: boolean
   additions: number
   deletions: number
-  /** A patch was cut to fit the relay's message; files and counts are complete. */
+  /** A patch was cut to fit one message; files and counts are complete. */
   truncated: boolean
   files: {
     path: string
@@ -130,7 +184,7 @@ export interface ChatDiff {
   }[]
 }
 
-export interface ChatThread {
+export interface ChatThread extends ChatWork {
   thread: string
   project: string
   branch: string | null
@@ -151,7 +205,49 @@ export interface Note {
   text: string
 }
 
-/** A refusal from the relay or the machine. `status`: 400 bad call, 401 bad token, 409 not now (the message says why), 429 too many running, 503 machine offline, 504 no answer in time. */
+/** What each verb answers. docs/yap.md, "Remote verbs", has what each takes. */
+export interface Answers {
+  'hello': Hello
+  'projects': Project[]
+  'sessions': Session[]
+  'spawns': Spawn[]
+  'spawn': { id: string }
+  'notes': Note[]
+  'note': Note
+  'say': { id: string; to: string[]; woke: string[] }
+  'inbox': Message[]
+  'chat': { thread: string; queued?: boolean }
+  'chat.unqueue': { text: string; images: string[] }
+  'chat.read': ChatRead
+  'chat.diff': ChatDiff
+  'chat.pr': { number: number; url: string }
+  'chat.run': Run
+  'chat.run.log': { lines: { n: number; text: string }[] }
+  'chat.update': { state: 'updated' | 'current' | 'conflicts'; files: string[] }
+  'chat.open': {}
+  'chat.stop': {}
+  'chat.drop': {}
+  'chats': ChatThread[]
+}
+
+/** What `watch` hands over, and what each kind is asked with. */
+export interface Pushes {
+  state: { sessions: Session[]; chats: ChatThread[] }
+  /** `chat.read`'s answer with the events after the last ones. */
+  thread: ChatRead
+  log: { thread: string; lines: { n: number; text: string }[] }
+}
+
+/** What a page keeps to reach the computer again. `key` is this browser's alone: never send it anywhere. */
+export type Saved = { v: 2; relay: string; device: string; name: string; id: string; token: string; key: string }
+
+/** `on`: the computer answered. `away`: the computer is off, asleep or out of reach. `offline`: we are. `revoked`: this browser was removed. */
+export type Status = 'connecting' | 'on' | 'away' | 'offline' | 'revoked'
+
+/**
+ * A refusal, from the relay or the computer. `status`: 400 bad call, 401 this browser was removed, 403 wrong or used
+ * code, 409 not now (the message says why), 413 too big, 429 too many, 503 the computer is away, 504 no answer in time.
+ */
 export class YapError extends Error {
   constructor(
     readonly status: number,
@@ -162,155 +258,654 @@ export class YapError extends Error {
   }
 }
 
-/** Any fetch: the global one, a test double, a Worker service binding. */
-type Fetch = (url: string, init: RequestInit) => Promise<Response>
+type Bytes = Uint8Array<ArrayBuffer>
+type Socket = (url: string, protocols: string[]) => WebSocket
+interface Call {
+  text: string
+  timer: ReturnType<typeof setTimeout>
+  until: number
+  done: Promise<any>
+  resolve(answer: any): void
+  reject(e: YapError): void
+}
+interface Watcher {
+  kind: keyof Pushes
+  id?: string
+  after: number
+  fn: (data: any) => void
+}
 
+const V = 2
+const T = { hello: 1, welcome: 2, sealed: 3, pair: 4, paired: 5 }
+/** JSON in one frame, and in one message. */
+const PIECE = 256 * 1024
+const MOST = 32 * 1024 * 1024
+/** How often the line is felt for, and how long a check of it may take. */
+const BEAT = 20_000
+const CHECK = 4000
+/** How long a dial, or a computer that should be there, may take to answer. */
+const PATIENCE = 10_000
+/** How long a call that was on its way waits for a computer that just left to come back: a restart takes a second. */
+const GRACE = 3000
+const DAY = 24 * 60 * 60_000
+const HELD_BYTES = 1024 * 1024
+
+/** The line from this browser to one computer. It connects by itself, and again whenever it breaks, until `close`. */
 export class Yap {
+  status: Status = 'connecting'
+  private heard: Set<(s: Status) => void> = new Set()
+  private ws: WebSocket | null = null
+  private session: Sealed | null = null
+  private calls = new Map<string, Call>()
+  private watchers: Watcher[] = []
+  private asked = false
+  private closed = false
+  private tries = 0
+  /** When anything last came down the line, and when a `ping` that has had no answer yet went out. */
+  private last = 0
+  private pinged = 0
+  private queued = 0
+  private beaten = 0
+  private timers: Partial<Record<'dial' | 'beat' | 'patience' | 'check' | 'grace', ReturnType<typeof setTimeout>>> = {}
+  private socket: Socket
+  private now: () => number
+
   constructor(
-    readonly relay: string,
-    readonly device: string,
-    readonly token: string,
-    private fetcher: Fetch = (url, init) => fetch(url, init),
+    readonly saved: Saved,
+    io: { socket?: Socket; now?: () => number } = {},
   ) {
-    this.relay = relay.replace(/\/$/, '')
-  }
-
-  /** Trade the pairing string `yap pair` printed (`<device>.<code>`) for a client. Works once. */
-  static async claim(relay: string, pairing: string, fetcher: Fetch = (url, init) => fetch(url, init)) {
-    const [device, code] = pairing.trim().split('.')
-    const { token } = await call<{ token: string }>(fetcher, `${relay.replace(/\/$/, '')}/claim`, { device, code })
-    return new Yap(relay, device, token, fetcher)
-  }
-
-  /** A client from what `JSON.stringify(yap)` kept. */
-  static from(saved: { relay: string; device: string; token: string }, fetcher?: Fetch) {
-    return new Yap(saved.relay, saved.device, saved.token, fetcher)
-  }
-
-  toJSON() {
-    return { relay: this.relay, device: this.device, token: this.token }
-  }
-
-  private verb<T>(name: string, body: object = {}) {
-    return call<T>(this.fetcher, `${this.relay}/d/${this.device}/${name}`, body, this.token)
-  }
-
-  /** The protocol version the machine speaks, and the verbs it takes. */
-  hello() {
-    return this.verb<Hello>('hello')
-  }
-
-  /** The repos the user registered with yap. Every other call names one of these. */
-  projects() {
-    return this.verb<Project[]>('projects')
-  }
-
-  /** Live agent sessions in those projects. */
-  sessions() {
-    return this.verb<Session[]>('sessions')
-  }
-
-  /** Background sessions started since the daemon did, newest first. `id` picks one, with its `log` after line `since`. */
-  spawns(id?: string, since = 0) {
-    return this.verb<Spawn[]>('spawns', id ? { id, since } : {})
-  }
-
-  notes(project: string) {
-    return this.verb<Note[]>('notes', { project })
-  }
-
-  /** Pin a note on the project's board; every session there hears of it. */
-  note(project: string, text: string) {
-    return this.verb<Note>('note', { project, text })
+    this.socket = io.socket ?? ((url, protocols) => new WebSocket(url, protocols))
+    this.now = io.now ?? Date.now
+    this.beaten = this.now()
+    this.dial()
+    this.beat()
   }
 
   /**
-   * Message one session (`to`: its name or id, a prefix will do) or all of them in the project. `re`: the id of a
-   * session's question or blocker this answers; with no `to` it goes to the asker and clears the question.
+   * Trade the code `yap pair` made, `<device>.<code>.<secret>` (or the link it is in), for what `new Yap` takes. It
+   * works once. `me` is what the computer calls this browser, like "Chrome on Windows".
    */
-  say(project: string, text: string, to?: string, o: { re?: string; kind?: 'question' | 'blocker' } = {}) {
-    return this.verb<{ id: string; to: string[]; woke: string[] }>('say', { project, text, to, ...o })
-  }
-
-  /** What sessions said to the user, and how background sessions ended, oldest first, after `since` (a `seq`); in one project, or all. */
-  inbox(since = 0, project?: string) {
-    return this.verb<Message[]>('inbox', { since, project })
-  }
-
-  /** Start a background agent session in the project on `task`. It runs on the user's machine. */
-  spawn(project: string, task: string) {
-    return this.verb<{ id: string }>('spawn', { project, text: task })
-  }
-
-  /**
-   * A message in a chat with Claude Code on the machine; a new thread when none is named. Read-only in the project,
-   * unless the thread starts with `edits`: then it runs in a worktree and `yap/chat-*` branch of its own. With
-   * `task` too (a new edits thread only), it works on that task of the project's board, on `yap/<task>-<thread>`.
-   */
-  chat(project: string, text: string, o: { thread?: string; edits?: boolean; board?: boolean; task?: number } = {}) {
-    return this.verb<{ thread: string }>('chat', { project, text, ...o })
-  }
-
-  /** The thread's events after `after` (0 for all), and whether it is still answering. Poll it while `busy`. */
-  chatRead(thread: string, after = 0) {
-    return this.verb<ChatRead>('chat.read', { thread, after })
-  }
-
-  /** What an edits thread has changed so far, committed or not. */
-  chatDiff(thread: string) {
-    return this.verb<ChatDiff>('chat.diff', { thread })
-  }
-
-  /**
-   * Push the thread's branch and open its pull request; again, push and get the same one. 409 while it answers, or
-   * with nothing committed, or uncommitted changes. 504: still pushing, so ask again, or watch `pr` in `chatRead`.
-   */
-  chatPr(thread: string, title: string, body = '') {
-    return this.verb<{ number: number; url: string }>('chat.pr', { thread, title, body })
-  }
-
-  /** Stop the turn running in the thread. */
-  chatStop(thread: string) {
-    return this.verb<{}>('chat.stop', { thread })
-  }
-
-  /** Forget the thread; an edits thread's worktree and branch go too, unmerged work with them. */
-  chatDrop(thread: string) {
-    return this.verb<{}>('chat.drop', { thread })
-  }
-
-  /** Chat threads, newest first, each titled by its first message. */
-  chats(project?: string) {
-    return this.verb<ChatThread[]>('chats', project ? { project } : {})
-  }
-
-  /**
-   * Poll until the spawned session ends, and return how it did. `onLine` hears each line of its log once, as it
-   * goes. Rides out the machine dropping off for a while.
-   */
-  async wait(id: string, { every = 3000, timeout = 30 * 60_000, onLine }: { every?: number; timeout?: number; onLine?: (line: string) => void } = {}) {
-    const until = Date.now() + timeout
-    let since = 0
-    for (;;) {
-      const s = await this.verb<Spawn[]>('spawns', { id, since }).then(
-        ([s]) => s ?? Promise.reject(new YapError(400, `no spawn ${id} on this machine`)),
-        e => (e instanceof YapError && (e.status === 503 || e.status === 504) ? null : Promise.reject(e)),
-      )
-      for (const l of s?.log ?? []) if (l.n > since) (onLine?.(l.line), (since = l.n))
-      if (s?.done) return s
-      if (Date.now() > until) throw new YapError(504, `spawn ${id} still running after ${timeout} ms`)
-      await new Promise(r => setTimeout(r, every))
+  static async pair(relay: string, code: string, me: string): Promise<Saved> {
+    relay = relay.replace(/\/$/, '')
+    const [device, short, secret] = code.trim().replace(/^.*#pair=/, '').split('.')
+    const bytes = /^[\w-]{43}$/.test(secret ?? '') ? unb64(secret) : null
+    if (!/^[0-9a-f]{16}$/.test(device) || !short || !bytes) throw new YapError(400, 'that is not a whole code: copy all of it from the computer')
+    const { id, token } = await http<{ id: string; token: string }>(`${relay}/claim`, 'POST', undefined, JSON.stringify({ v: V, device, code: short }))
+    const key = await meet(relay, device, id, token, bytes, me)
+    // Only a line that worked is worth keeping, and the computer hears of this browser on it.
+    const saved: Saved = { v: V, relay, device, name: '', id, token, key: b64(key) }
+    const yap = new Yap(saved)
+    try {
+      await yap.send('ping', {}, { timeout: 15_000 })
+      return { ...saved, name: yap.computer }
+    } finally {
+      yap.close()
     }
+  }
+
+  /** The computer's name, from its own mouth once the line is up. */
+  private computer = ''
+
+  onStatus(fn: (s: Status) => void): () => void {
+    this.heard.add(fn)
+    return () => void this.heard.delete(fn)
+  }
+
+  private set(s: Status) {
+    if (this.status === s) return
+    this.status = s
+    for (const fn of [...this.heard]) guard(() => fn(s))
+  }
+
+  // Calls.
+
+  /**
+   * Ask the computer something. With the computer away it is refused at once with 503. A line that breaks meanwhile
+   * is no matter: the call is asked again with the same id, and the computer does what it asks once. So a call that
+   * failed with 503 or 504 can be asked again with the same `id`, and never happens twice.
+   */
+  call<K extends keyof Answers>(verb: K, body?: object, o?: { id?: string; timeout?: number }): Promise<Answers[K]>
+  call<T>(verb: string, body?: object, o?: { id?: string; timeout?: number }): Promise<T>
+  call(verb: string, body: object = {}, o: { id?: string; timeout?: number } = {}): Promise<unknown> {
+    if (this.status === 'away') return Promise.reject(new YapError(503, 'the computer is away'))
+    return this.send(verb, body, o)
+  }
+
+  private send(verb: string, body: object, o: { id?: string; timeout?: number } = {}): Promise<any> {
+    if (this.closed) return Promise.reject(new YapError(400, 'this line was closed'))
+    if (this.status === 'revoked') return Promise.reject(new YapError(401, 'this browser was removed from the computer: connect it again'))
+    const id = o.id ?? fresh()
+    if (!/^[\w-]{8,64}$/.test(id)) return Promise.reject(new YapError(400, 'an id is 8 to 64 letters, digits, - and _'))
+    const had = this.calls.get(id)
+    if (had) return had.done
+    const text = JSON.stringify({ id, verb, body })
+    // UTF-8 is at most three bytes a character; count only when it could matter.
+    if (text.length * 3 > MOST && utf8(text).length > MOST) return Promise.reject(new YapError(413, 'that is too big to send: 32 MB at most'))
+    // Images on a slow line: 100 KB a second is slow enough.
+    const wait = o.timeout ?? 30_000 + text.length / 100
+    const call = { text, until: this.now() + wait } as Call
+    call.done = new Promise((resolve, reject) => Object.assign(call, { resolve, reject }))
+    call.timer = setTimeout(() => this.fail(id, new YapError(504, 'the computer did not answer in time')), wait)
+    this.calls.set(id, call)
+    if (this.session?.up) this.post(this.session, text)
+    return call.done
+  }
+
+  private fail(id: string, e: YapError) {
+    const c = this.calls.get(id)
+    if (!c) return
+    this.calls.delete(id)
+    clearTimeout(c.timer)
+    c.reject(e)
+  }
+
+  private failAll(e: YapError) {
+    for (const id of [...this.calls.keys()]) this.fail(id, e)
+  }
+
+  // Watching.
+
+  /**
+   * Hear of changes as they happen, from the first answer on. It goes on over a broken line, from where it was. A
+   * line follows one thread and one log at a time: the last one watched.
+   */
+  watch(kind: 'state', o: null, fn: (data: Pushes['state']) => void): () => void
+  watch(kind: 'thread', o: { id: string; after: number }, fn: (data: Pushes['thread']) => void): () => void
+  watch(kind: 'log', o: { id: string; after: number }, fn: (data: Pushes['log']) => void): () => void
+  watch(kind: keyof Pushes, o: { id: string; after: number } | null, fn: (data: any) => void): () => void {
+    const w: Watcher = { kind, id: o?.id, after: o?.after ?? 0, fn }
+    this.watchers.push(w)
+    this.ask()
+    return () => {
+      this.watchers = this.watchers.filter(x => x !== w)
+      this.ask()
+    }
+  }
+
+  /** Tell the computer what is watched now. Once for all that changed in this turn. */
+  private ask() {
+    if (this.asked) return
+    this.asked = true
+    queueMicrotask(() => {
+      this.asked = false
+      const s = this.session
+      if (!s?.up) return
+      const one = (kind: keyof Pushes) => {
+        const id = this.watchers.filter(w => w.kind === kind).at(-1)?.id
+        const all = this.watchers.filter(w => w.kind === kind && w.id === id)
+        return id === undefined ? null : { id, after: Math.min(...all.map(w => w.after)) }
+      }
+      this.post(s, JSON.stringify({ id: fresh(), verb: 'watch', body: { state: this.watchers.some(w => w.kind === 'state') || null, thread: one('thread'), log: one('log') } }))
+    })
+  }
+
+  private pushed(kind: keyof Pushes, data: any) {
+    for (const w of [...this.watchers]) {
+      if (w.kind !== kind) continue
+      if (kind === 'state') {
+        guard(() => w.fn(data))
+        continue
+      }
+      if (w.id !== data.thread) continue
+      // Two may watch one thread from different places: each gets what is after its own.
+      const list = kind === 'thread' ? 'events' : 'lines'
+      const news = (data[list] as { n: number }[]).filter(e => e.n > w.after)
+      if (kind === 'log' && !news.length) continue
+      w.after = news.at(-1)?.n ?? w.after
+      guard(() => w.fn({ ...data, [list]: news }))
+    }
+  }
+
+  // For a computer that is away.
+
+  /**
+   * Leave a `chat` start with the relay, sealed, for when the computer is back: 24 hours, 1 MB. It runs once, and
+   * `call('chat', body, { id })` with the same id gets its answer afterwards.
+   */
+  async hold(body: object, id = fresh()): Promise<{ id: string; until: number }> {
+    const at = this.now()
+    const iv = random(12)
+    const key = await aes(await derive(unb64(this.saved.key), new Uint8Array(0), `yap/2 held ${this.saved.device}.${this.saved.id}`))
+    const box = await seal(key, iv, utf8(`yap/2 held ${this.saved.device}.${this.saved.id} ${id}`), utf8(JSON.stringify({ at, until: at + DAY, body })))
+    if (box.length > HELD_BYTES) throw new YapError(413, 'too big to keep for later: 1 MB at most')
+    await this.relay(`/${id}`, 'PUT', join(iv, box))
+    return { id, until: at + DAY }
+  }
+
+  /** This browser's starts the computer has not taken yet. */
+  held(): Promise<{ id: string; at: number; until: number }[]> {
+    return this.relay('', 'GET')
+  }
+
+  /** Cancel one. 409 or 404 once the computer has it. */
+  async unhold(id: string): Promise<void> {
+    await this.relay(`/${encodeURIComponent(id)}`, 'DELETE')
+  }
+
+  private relay<T>(path: string, method: string, body?: Bytes) {
+    return http<T>(`${this.saved.relay}/d/${this.saved.device}/held${path}`, method, this.saved.token, body)
+  }
+
+  // The line.
+
+  /** The page came back, or the network did: check the line now rather than at the next beat. */
+  wake(): void {
+    if (this.closed || this.status === 'revoked') return
+    if (!this.ws) {
+      this.tries = 0
+      return this.dial()
+    }
+    if (this.ws.readyState !== 1 || this.timers.check) return
+    const ws = this.ws
+    const s = this.session
+    const at = this.now()
+    // It may have died long ago, and nobody can say it is on until it answers.
+    if (at - this.last > 2 * BEAT && (this.status === 'on' || this.status === 'away')) this.set('connecting')
+    let relay = false
+    this.pinged ||= at
+    this.throughRelay = () => {
+      relay = true
+      if (s?.up) return
+      this.stop('check')
+      // The computer was not there before either, and is not being waited for.
+      if (this.status === 'connecting' && !this.timers.patience) this.set('away')
+    }
+    write(ws, 'ping')
+    if (s?.up)
+      this.send('ping', {}, { timeout: CHECK }).then(
+        () => {
+          if (this.session !== s) return
+          this.stop('check')
+          this.set('on')
+        },
+        () => {},
+      )
+    let going = ws.bufferedAmount
+    const check = () =>
+      this.after('check', CHECK, () => {
+        if (this.ws !== ws) return
+        // Images still going out: the question waits behind them.
+        if (ws.bufferedAmount && ws.bufferedAmount !== going) {
+          going = ws.bufferedAmount
+          return check()
+        }
+        if (!relay && this.last <= at) return this.lost(ws, 0)
+        // The relay is there and the computer is not, whatever the relay thinks. Say hello again in case it is only slow.
+        if (this.session === s && s?.up) {
+          this.set('away')
+          this.leaving()
+          this.hello()
+        }
+      })
+    check()
+  }
+  private throughRelay: (() => void) | null = null
+
+  close(): void {
+    this.closed = true
+    for (const k of Object.keys(this.timers) as 'dial'[]) this.stop(k)
+    this.failAll(new YapError(400, 'this line was closed'))
+    this.watchers = []
+    this.heard.clear()
+    this.session = null
+    const ws = this.ws
+    this.ws = null
+    if (ws) guard(() => ws.close())
+  }
+
+  private after(name: keyof Yap['timers'], ms: number, fn: () => void) {
+    this.stop(name)
+    this.timers[name] = setTimeout(() => (delete this.timers[name], fn()), ms)
+  }
+  private stop(name: keyof Yap['timers']) {
+    clearTimeout(this.timers[name])
+    delete this.timers[name]
+  }
+
+  private beat() {
+    this.after('beat', BEAT, () => {
+      const now = this.now()
+      // The machine slept, or the page did.
+      const slept = now - this.beaten > 4 * BEAT
+      this.beaten = now
+      const ws = this.ws
+      if (slept) this.wake()
+      else if (ws?.readyState === 1) {
+        // A page in the background beats once a minute, so what counts is a ping with no answer, not the silence. One
+        // that waits behind images still going out is not late either.
+        const going = ws.bufferedAmount > 0 && ws.bufferedAmount !== this.queued
+        if (this.pinged && !going && now - this.pinged > BEAT / 2) this.lost(ws, 0)
+        else {
+          if (going) this.pinged = 0
+          if (!this.pinged) {
+            this.pinged = now
+            write(ws, 'ping')
+          }
+        }
+        this.queued = ws.bufferedAmount
+      }
+      this.beat()
+    })
+  }
+
+  private dial() {
+    this.stop('dial')
+    if (this.closed || this.ws) return
+    let ws: WebSocket
+    try {
+      ws = this.socket(`${this.saved.relay.replace(/^http/, 'ws')}/line?device=${this.saved.device}`, ['yap.2', `yap.t.${this.saved.token}`])
+    } catch {
+      return this.again()
+    }
+    this.ws = ws
+    ws.binaryType = 'arraybuffer'
+    this.pinged = this.queued = 0
+    let queue: Promise<unknown> = Promise.resolve()
+    // Until the relay has said whether the computer is there.
+    this.after('patience', PATIENCE, () => this.lost(ws))
+    ws.onopen = () => {
+      if (this.ws !== ws) return
+      this.last = this.now()
+      this.set('connecting')
+    }
+    ws.onerror = () => {}
+    ws.onclose = e => {
+      if (this.ws !== ws) return
+      if (e.code === 4401) this.revoked()
+      else this.lost(ws)
+    }
+    ws.onmessage = e => {
+      if (this.ws !== ws) return
+      this.last = this.now()
+      if (typeof e.data !== 'string') {
+        // One at a time, in order: opening one takes a moment.
+        const frame = new Uint8Array(e.data as ArrayBuffer)
+        queue = queue.then(() => (this.ws === ws ? this.read(frame) : undefined)).catch(() => this.lost(ws))
+        return
+      }
+      if (e.data === 'pong') {
+        this.pinged = 0
+        this.throughRelay?.()
+        this.throughRelay = null
+        return
+      }
+      let m: any
+      try {
+        m = JSON.parse(e.data)
+      } catch {
+        return
+      }
+      if (m?.k !== 'computer') return
+      this.stop('patience')
+      if (m.on) {
+        if (this.status !== 'away') this.set('connecting')
+        this.hello()
+      } else {
+        this.tries = 0
+        this.session = null
+        this.set('away')
+        this.leaving()
+      }
+    }
+  }
+
+  /** This socket is done with, whether or not it ever says it closed. */
+  private lost(ws: WebSocket, wait?: number) {
+    if (this.ws !== ws) return
+    this.ws = null
+    this.session = null
+    this.throughRelay = null
+    for (const k of ['patience', 'check', 'grace'] as const) this.stop(k)
+    guard(() => ws.close())
+    this.set('offline')
+    this.again(wait)
+  }
+
+  private again(wait?: number) {
+    if (this.closed) return
+    this.set('offline')
+    // Half of it by chance, so a relay that restarts is not met by every browser at once.
+    const most = Math.min(1000 * 2 ** this.tries++, 30_000)
+    this.after('dial', wait ?? most * (0.5 + Math.random() / 2), () => this.dial())
+  }
+
+  private revoked() {
+    const ws = this.ws
+    this.ws = null
+    this.session = null
+    for (const k of Object.keys(this.timers) as 'dial'[]) this.stop(k)
+    if (ws) guard(() => ws.close())
+    this.failAll(new YapError(401, 'this browser was removed from the computer: connect it again'))
+    this.set('revoked')
+  }
+
+  /** The computer went with calls unanswered. It may only be restarting; past that they are told. */
+  private leaving() {
+    if (this.calls.size) this.after('grace', GRACE, () => this.status === 'on' || this.failAll(new YapError(503, 'the computer went away before it answered')))
+  }
+
+  private hello() {
+    const ws = this.ws
+    if (!ws) return
+    const mine = random(32)
+    this.session = new Sealed(unb64(this.saved.key), `${this.saved.device}.${this.saved.id}`, mine)
+    write(ws, join(new Uint8Array([V, T.hello]), mine))
+    // The relay says it is there. If it does not answer it is asleep or gone, whatever the relay says.
+    this.after('patience', PATIENCE, () => {
+      this.set('away')
+      this.leaving()
+    })
+  }
+
+  private async read(frame: Bytes) {
+    const s = this.session
+    if (!s) return
+    if (frame[0] !== V) throw new Error('not this version')
+    if (frame[1] === T.welcome) {
+      // An answer to an earlier hello.
+      if (s.ready || !s.mine.every((b, i) => b === frame[2 + i])) return
+      if (frame.length !== 66) throw new Error('not a welcome')
+      return s.start(frame.slice(34))
+    }
+    if (frame[1] !== T.sealed) throw new Error('not a frame')
+    // Sealed for a connection from before this hello.
+    if (!s.ready) return
+    const text = await s.open(frame)
+    if (text === null || this.session !== s) return
+    const m = JSON.parse(text)
+    if (m.hi) {
+      // Sealed under both nonces: it is the computer, and it is there now.
+      s.up = true
+      this.computer = String(m.hi.name ?? '')
+      this.tries = 0
+      this.stop('patience')
+      this.stop('grace')
+      this.set('on')
+      this.post(s, JSON.stringify({ id: fresh(), verb: 'ping' }))
+      const now = this.now()
+      for (const [id, c] of [...this.calls]) {
+        // After a long sleep the clock on it may not have rung yet, and its answer may be forgotten.
+        if (now >= c.until) this.fail(id, new YapError(504, 'the computer did not answer in time'))
+        else this.post(s, c.text)
+      }
+      return this.ask()
+    }
+    if (m.push) return this.pushed(m.push, m.data)
+    const c = this.calls.get(m.id)
+    if (!c) return
+    this.calls.delete(m.id)
+    clearTimeout(c.timer)
+    if (m.error !== undefined) c.reject(new YapError(m.status ?? 400, m.error))
+    else c.resolve(m.answer)
+  }
+
+  private post(s: Sealed, text: string) {
+    const ws = this.ws
+    s.out = s.out
+      .then(async () => {
+        for (const piece of pieces(utf8(text))) {
+          const frame = await s.seal(piece)
+          if (this.session !== s || this.ws !== ws || !ws) return
+          write(ws, frame)
+        }
+      })
+      .catch(() => {})
   }
 }
 
-async function call<T>(fetcher: Fetch, url: string, body: object, token?: string): Promise<T> {
-  const res = await fetcher(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
-    body: JSON.stringify(body),
-  })
+/** A listener that throws is its own trouble, not the line's. */
+const guard = (fn: () => void) => {
+  try {
+    fn()
+  } catch (e) {
+    console.error(e)
+  }
+}
+/** A socket that is closing throws; its close says the rest. */
+const write = (ws: WebSocket, data: string | Bytes) => {
+  try {
+    ws.send(data)
+  } catch {}
+}
+
+async function http<T>(url: string, method: string, token?: string, body?: string | Bytes): Promise<T> {
+  let res: Response
+  try {
+    res = await fetch(url, { method, body, headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(typeof body === 'string' ? { 'content-type': 'application/json' } : {}) } })
+  } catch {
+    throw new YapError(503, 'the relay is out of reach: check your connection')
+  }
   const data: any = await res.json().catch(() => ({}))
-  if (!res.ok) throw new YapError(res.status, data?.error ?? `${res.status} ${res.statusText}`)
+  if (!res.ok) throw new YapError(res.status, data?.error ?? `the relay said ${res.status}`)
   return data as T
+}
+
+// The crypto. The computer's half is src/line.ts.
+
+const enc = new TextEncoder()
+const utf8 = (s: string) => enc.encode(s) as Bytes
+const random = (n: number) => crypto.getRandomValues(new Uint8Array(n)) as Bytes
+const b64 = (b: Uint8Array) => btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+const unb64 = (s: string) => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0)) as Bytes
+const fresh = () => b64(random(16))
+const join = (...parts: Uint8Array[]) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0)) as Bytes
+  let at = 0
+  for (const p of parts) {
+    out.set(p, at)
+    at += p.length
+  }
+  return out
+}
+/** A first byte that says whether more comes, then the piece. */
+function* pieces(all: Bytes) {
+  for (let at = 0; at === 0 || at < all.length; at += PIECE) yield join(new Uint8Array([at + PIECE < all.length ? 1 : 0]), all.subarray(at, at + PIECE))
+}
+
+async function derive(ikm: Bytes, salt: Bytes, info: string) {
+  const k = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits'])
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info: utf8(info) }, k, 256)) as Bytes
+}
+const aes = (key: Bytes) => crypto.subtle.importKey('raw', key, 'AES-GCM', false, ['encrypt', 'decrypt'])
+const seal = async (key: CryptoKey, iv: Bytes, aad: Bytes, data: Bytes) => new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, data)) as Bytes
+const open = async (key: CryptoKey, iv: Bytes, aad: Bytes, data: Bytes) => new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv, additionalData: aad }, key, data)) as Bytes
+/** The counter as a nonce: 12 bytes, big-endian. */
+const counted = (n: number) => {
+  const iv = new Uint8Array(12) as Bytes
+  new DataView(iv.buffer).setBigUint64(4, BigInt(n))
+  return iv
+}
+
+/** One connection: a key each way, from this browser's key and a nonce from both ends, and a counter each way. */
+class Sealed {
+  ready = false
+  /** The computer has proved it is there. */
+  up = false
+  out: Promise<unknown> = Promise.resolve()
+  private tx!: CryptoKey
+  private rx!: CryptoKey
+  private sent = 0
+  private got = 0
+  private parts: Bytes[] = []
+  private size = 0
+
+  constructor(
+    private key: Bytes,
+    private whose: string,
+    readonly mine: Bytes,
+  ) {}
+
+  async start(theirs: Bytes) {
+    const salt = join(this.mine, theirs)
+    this.tx = await aes(await derive(this.key, salt, `yap/2 to computer ${this.whose}`))
+    this.rx = await aes(await derive(this.key, salt, `yap/2 to browser ${this.whose}`))
+    this.ready = true
+  }
+
+  async seal(piece: Bytes) {
+    const head = new Uint8Array([V, T.sealed]) as Bytes
+    return join(head, await seal(this.tx, counted(this.sent++), head, piece))
+  }
+
+  /** The message this frame completes, or null when more is to come. Throws on anything but the next frame. */
+  async open(frame: Bytes) {
+    const plain = await open(this.rx, counted(this.got), frame.slice(0, 2), frame.subarray(2))
+    this.got++
+    this.parts.push(plain.subarray(1))
+    this.size += plain.length - 1
+    if (this.size > MOST) throw new Error('too much in one message')
+    if (plain[0]) return null
+    const whole = new TextDecoder('utf-8', { fatal: true }).decode(join(...this.parts))
+    this.parts = []
+    this.size = 0
+    return whole
+  }
+}
+
+/** First contact: an ephemeral key from each end, both proved with the link's secret, make this browser's key. */
+function meet(relay: string, device: string, id: string, token: string, secret: Bytes, me: string): Promise<Bytes> {
+  const whose = `${device}.${id}`
+  return new Promise<Bytes>((resolve, reject) => {
+    const ws = new WebSocket(`${relay.replace(/^http/, 'ws')}/line?device=${device}`, ['yap.2', `yap.t.${token}`])
+    ws.binaryType = 'arraybuffer'
+    let over = false
+    const end = (e: YapError | null, key?: Bytes) => {
+      if (over) return
+      over = true
+      clearTimeout(timer)
+      guard(() => ws.close())
+      if (key) resolve(key)
+      else reject(e)
+    }
+    const no = (why: string, status = 503) => end(new YapError(status, `${why}. Make a new code on the computer and try again`))
+    const timer = setTimeout(() => no('the computer did not answer', 504), 15_000)
+    let mine: CryptoKeyPair | undefined
+    let ours: Bytes
+    ws.onerror = () => {}
+    ws.onclose = () => no('the computer did not take this code', 403)
+    ws.onmessage = async e => {
+      try {
+        if (typeof e.data === 'string') {
+          const m = e.data === 'pong' ? null : JSON.parse(e.data)
+          if (m?.k !== 'computer' || mine) return
+          if (!m.on) return no('the computer went away')
+          mine = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits'])) as CryptoKeyPair
+          ours = new Uint8Array((await crypto.subtle.exportKey('raw', mine.publicKey)) as ArrayBuffer)
+          const head = join(new Uint8Array([V, T.pair]), ours)
+          return write(ws, join(head, await seal(await aes(await derive(secret, ours, `yap/2 pair ${whose}`)), counted(0), head, utf8(me.slice(0, 80)))))
+        }
+        const frame = new Uint8Array(e.data as ArrayBuffer)
+        if (!ours || frame[0] !== V || frame[1] !== T.paired) throw new Error('not an answer')
+        const theirs = frame.slice(2, 67)
+        const their = await crypto.subtle.importKey('raw', theirs, { name: 'ECDH', namedCurve: 'P-256' }, false, [])
+        const shared = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: their }, mine!.privateKey, 256)) as Bytes
+        const [ikm, salt] = [join(shared, secret), join(ours, theirs)]
+        // Opens only if the computer, holding the secret, saw our key and sent this one.
+        await open(await aes(await derive(ikm, salt, `yap/2 paired ${whose}`)), counted(0), frame.slice(0, 67), frame.subarray(67))
+        end(null, await derive(ikm, salt, `yap/2 key ${whose}`))
+      } catch {
+        no('what answered was not the computer', 403)
+      }
+    }
+  })
 }

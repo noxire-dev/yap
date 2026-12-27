@@ -10,7 +10,5 @@
   "routes": [{ "pattern": "yap.rinai.dev", "custom_domain": true }],
   // The workers.dev address carries the account's name.
   "workers_dev": false,
-  "preview_urls": false,
-  // The page `yap pair` opens with the code after `#pair=`.
-  "vars": { "APP": "https://rinai.dev/agents" }
+  "preview_urls": false
 }

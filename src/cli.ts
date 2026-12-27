@@ -3,13 +3,15 @@ import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { SETTINGS, type Settings, build, dir, home, settings, url, version } from './env'
+import { SETTINGS, type Settings, build, dir, home, setSettings, settings, url, version } from './env'
 import { STALE, ago } from './sessions'
-import { login, startCommand } from './startup'
-import { pair } from './bridge'
+import { login } from './startup'
+import { build as buildTray, busy, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
+import { openWindow } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
 
 const USAGE = `yap                 open the board (starts the daemon if it isn't running)
+yap app [<agent>]   open yap's window: every agent, project and connected browser; with an agent's id, at that one
 yap status          every project's rail
 yap show <ticket>   one ticket: criteria, verdicts, what was done, journal
 yap goal <text>     plan tickets for this repo from a sentence (--rinai files it as an issue too); run from a
@@ -32,22 +34,27 @@ yap inbox           what sessions in this repo said to the user, and how backgro
 yap spawn [--codex] [--skills <a,b>] <text>  start a background Claude Code (or Codex) session here on that task; its last word comes back to you. --skills: a lean one, only yap and those plugins or skills
 yap spawns [<id>]    the background sessions yap started, and how each ended; with an id, what it does as it goes, live
 yap mcp             yap as an MCP server on stdio, for agents without hooks (Codex, Cursor, Zed)
-yap config [<key> [<value>]]  yap's settings: spawns, how many background sessions run at once (3)
+yap config [<key> [<value>]]  yap's settings: spawns, how many background sessions run at once (3); notify, what
+                    the icon tells you (all, asks or off); awake, no sleep while an agent works (true or false)
 yap handoffs [trusted|ask]  whether an agent acts on another session's handoff of work you started (trusted,
                     confirmed on the desktop) or asks you first (ask, the default)
-yap pair [<relay>]   let one more browser reach this machine, through Rinai's relay or your own: opens the page to
+yap pair [<relay> [<page>]]  let one more browser reach this machine, through Rinai's relay or your own (and the page
+                    of yours that takes the code): opens the page to
                     connect, and prints the code. Browsers already connected stay connected. On Windows yap then
                     starts when you log in, so the machine is there when you open the page
 yap startup [on|off]  whether yap starts when you log in (Windows)
-yap unpair           forget the pairing, here and on the relay: every web client's token stops working
-yap bridge           whether this machine is paired, and connected
+yap tray             put yap's icon by the clock (Windows). It starts yap, and brings it back if it stops
+yap quit [--yes]     end yap and its icon; --yes also while agents are working
+yap unpair [<id>]    disconnect every browser, or the one with that id, and forget their keys
+yap bridge           whether this machine is paired and connected, and its browsers
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
                     takes the note it supersedes down in the same step, -d <id> takes one down
 yap notes           this repo's board
 yap claim <path> <why>   tell the other sessions you're working under that file or directory; they're warned before editing there
 yap release <id> | --mine   end a claim early, or every one of yours
 yap claims          this repo's live claims, every worktree
-yap start | stop    the daemon in the background; stop kills running agents and requeues their tickets
+yap start | stop    the daemon in the background; stop kills running agents and requeues their tickets. With the icon on,
+                    yap comes back by itself: \`yap quit\` ends both
 yap serve           the daemon in the foreground
 yap help            this list; yap <command> --help, the lines about one command`
 
@@ -395,7 +402,37 @@ try {
     console.log(lines.join('\n'))
   }
   else if (cmd === 'serve') await import('./server')
-  else if (cmd === 'start') await daemon()
+  else if (cmd === 'start') {
+    await daemon()
+    // From the icon: a newer yap.exe is made ready for its next start. From an older yap's login entry: the icon takes over.
+    if (rest[0] === '--tray') {
+      try {
+        buildTray()
+      } catch {}
+    } else if (!process.env.YAP_HOME && renewLogin()) await tray()
+  } else if (cmd === 'app') {
+    await daemon()
+    openWindow((await api.send('POST', '/api/app/ticket', { agent: rest[0] })).url, home)
+  } else if (cmd === 'tray') {
+    const did = await tray()
+    if (!process.env.YAP_HOME) renewLogin()
+    console.log(did === 'already' ? "yap's icon is already by the clock" : did === 'renewed' ? "yap's icon is by the clock, the new version" : "yap's icon is by the clock. If you don't see it, look behind the ^ there and drag it out")
+  } else if (cmd === 'quit') {
+    const s = await running()
+    const spawned = s ? (await api.get<{ done?: number }[]>('/api/spawns')).filter(x => !x.done).length : 0
+    const agents = s ? await api.get<{ agents?: { state: string }[] }>('/api/app').then(a => (a.agents ?? []).filter(x => x.state === 'working').length, () => 0) : 0
+    const wait = busy(Math.max(agents, spawned + Object.keys(s?.activity ?? {}).length))
+    if (wait && !rest.includes('--yes')) throw new Error(wait)
+    // The icon first: it would bring yap back.
+    const icon = leave()
+    const on = !!(await running())
+    if (on) await api.send('POST', '/api/stop')
+    for (let i = 0; on && (await running()); i++) {
+      if (i > 50) throw new Error('yap was told to stop and still answers')
+      await Bun.sleep(100)
+    }
+    console.log(on || icon ? 'yap has quit' : 'yap was not running')
+  }
   else if (cmd === 'status') {
     const s = await running()
     console.log(s ? status(s, cols, readSeen()) : 'the daemon is not running. `yap` starts it.')
@@ -497,50 +534,54 @@ try {
     const r = await api.send('POST', '/yap/spawn', { session: me, cwd: target(), text: rest.join(' '), agent: codex ? 'codex' : undefined, skills })
     console.log(`started @${r.id} in the background. It is a peer: \`yap say '@${r.id}'\` reaches it. Its last word comes ${me ? 'to this session when it finishes' : 'back in `yap spawns`'}.`)
   } else if (cmd === 'pair') {
-    const relay = String(rest[0] ?? 'https://yap.rinai.dev').replace(/\/$/, '')
-    if (!/^https?:\/\//.test(relay)) throw new Error('yap pair <relay url>, like https://relay.example.com')
-    const file = join(home, 'bridge.json')
-    const { code, app, ...pairing } = await pair(relay, existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : null)
-    writeFileSync(file, JSON.stringify(pairing), { mode: 0o600 })
     await daemon()
-    await api.send('POST', '/api/bridge')
+    const { link, code, until } = await api.send('POST', '/api/browsers/offer', { relay: rest[0], page: rest[1] })
     let up = false
-    for (let i = 0; i < 50 && !up; i++) (up = !!(await api.get<{ connected?: boolean }>('/api/bridge')).connected) || (await Bun.sleep(100))
+    let relay = ''
+    for (let i = 0; i < 50 && !up; i++) {
+      const s = await api.get<{ relay: string; connected: boolean }>('/api/bridge')
+      relay = s.relay
+      if (!(up = s.connected)) await Bun.sleep(100)
+    }
     // A daemon with a home of its own is somebody's experiment, not what this person wants at login.
-    const atLogin = !process.env.YAP_HOME && !!login()?.set(startCommand())
-    const whole = `${pairing.device}.${code}`
-    const link = app && /^https?:\/\/[^\s"]+$/.test(app) ? `${app}#pair=${whole}` : null
+    const atLogin = !process.env.YAP_HOME && !!login()?.set(loginCommand())
+    if (atLogin) await tray()
     // Only for a person at a terminal: a script or an agent that pairs gets the link to pass on.
     if (link && process.stdout.isTTY) Bun.spawn(process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', link] : [process.platform === 'darwin' ? 'open' : 'xdg-open', link], { stdio: ['ignore', 'ignore', 'ignore'] }).unref()
     console.log(
       `${up ? `connected to ${relay}` : `paired with ${relay}, but the line is not up yet; \`yap bridge\` says when it is`}.\n\n` +
-        `${link ? `Open this in the browser you want to use, within ten minutes; it works once:\n\n  ${link}\n\nOr enter the code there` : 'Enter this code where you connect, within ten minutes; it works once'}:\n\n  ${whole}\n\n` +
-        `Whoever holds it can start agents in your registered projects and message their sessions. \`yap unpair\` takes that back.` +
+        `${link ? `Open this in the browser you want to use before ${new Date(until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}; it works once:\n\n  ${link}\n\nOr enter the code there` : 'Enter this code where you connect, within ten minutes; it works once'}:\n\n  ${code}\n\n` +
+        `Keep it to yourself: whoever uses it can start agents in your registered projects and message their sessions. \`yap bridge\` lists your browsers and \`yap unpair\` takes them all back.` +
         (atLogin ? '\nyap now starts when you log in; `yap startup off` stops that.' : ''),
     )
   } else if (cmd === 'startup') {
     const l = login()
     if (!l) throw new Error('only on Windows for now; elsewhere, run `yap start` from your own login script')
     if (rest[0] && !['on', 'off'].includes(rest[0])) throw new Error('yap startup [on|off]')
-    if (rest[0] === 'on' && !l.set(startCommand())) throw new Error("couldn't write the login entry")
+    if (rest[0] === 'on' && process.env.YAP_HOME) throw new Error('YAP_HOME is set, and what starts at login would not know it')
+    if (rest[0] === 'on' && !l.set(loginCommand())) throw new Error("couldn't write the login entry")
     if (rest[0] === 'off' && l.get()) l.set(null)
     console.log(l.get() ? 'yap starts when you log in' : 'yap does not start when you log in. `yap startup on` makes it')
   } else if (cmd === 'unpair') {
-    const file = join(home, 'bridge.json')
-    let p: { relay: string; device: string; secret: string } | null = null
-    try {
-      p = JSON.parse(readFileSync(file, 'utf8'))
-    } catch {}
-    if (!p) throw new Error('this machine is not paired')
-    const r = await fetch(`${p.relay}/d/${p.device}`, { method: 'DELETE', headers: { authorization: `Bearer ${p.secret}` } }).catch(() => null)
-    rmSync(file)
-    if (!process.env.YAP_HOME && login()?.get()) login()!.set(null)
-    if (await running()) await api.send('POST', '/api/bridge')
-    console.log(r?.ok ? `unpaired from ${p.relay}` : `forgot the pairing here; the relay ${r ? `said ${r.status}` : "couldn't be reached"}, so tokens it issued may still be stored there, with nothing to reach`)
+    await daemon()
+    if (rest[0]) {
+      const { browsers } = await api.get<{ browsers: { id: string; name: string }[] }>('/api/bridge')
+      const hit = browsers.filter(b => b.id.startsWith(rest[0]))
+      if (hit.length !== 1) throw new Error(hit.length ? `${rest[0]} fits more than one browser` : `no browser ${rest[0]}; \`yap bridge\` lists them`)
+      await api.send('DELETE', `/api/browsers/${hit[0].id}`)
+      console.log(`${hit[0].name} is no longer connected`)
+    } else {
+      const { told } = await api.send('DELETE', '/api/bridge')
+      console.log(told ? 'unpaired: no browser reaches this computer any more' : "unpaired here, so no browser reaches this computer any more. The relay couldn't be told, and still has its id and what browsers left for later, sealed")
+    }
   } else if (cmd === 'bridge') {
     if (!(await running())) throw new Error('the daemon is not running')
-    const b = await api.get<{ relay?: string; device?: string; connected?: boolean }>('/api/bridge')
-    console.log(b.relay ? `paired with ${b.relay} as ${b.device}, ${b.connected ? 'connected' : 'not connected right now'}` : 'not paired. `yap pair <relay>` pairs it')
+    const b = await api.get<{ relay: string | null; connected: boolean; browsers: { id: string; name: string; seen: number; on: boolean }[] }>('/api/bridge')
+    if (!b.relay) console.log('not paired. `yap pair` connects a browser')
+    else
+      console.log(
+        [`paired with ${b.relay}, ${b.connected ? 'connected' : 'not connected right now'}`, ...(b.browsers.length ? b.browsers.map(x => `  ${x.id.slice(0, 8)}  ${x.name}, ${x.on ? 'connected' : `last here ${ago(x.seen)}`}`) : ['no browser is connected to this computer yet; `yap pair` connects one'])].join('\n'),
+      )
   } else if (cmd === 'spawns' && rest[0]) {
     if (!(await running())) throw new Error('the daemon is not running, so nothing it started is running')
     type One = { id: string; task: string; done?: number; ok?: boolean; result?: string; log: { n: number; line: string }[] }
@@ -577,11 +618,8 @@ try {
     else if (!(key in SETTINGS)) throw new Error(`no setting ${key}; there are ${Object.keys(SETTINGS).join(', ')}`)
     else if (value === undefined) console.log(now[key as keyof Settings])
     else {
-      const n = Number(value)
-      if (!Number.isInteger(n) || n < 1) throw new Error(`${key} takes a whole number, 1 or more`)
-      mkdirSync(home, { recursive: true })
-      writeFileSync(join(home, 'config.json'), JSON.stringify({ ...now, [key]: n }, null, 2) + '\n')
-      console.log(`${key} ${n}`)
+      const next = setSettings({ [key]: value === 'true' ? true : value === 'false' ? false : /^\d+$/.test(value) ? Number(value) : value })
+      console.log(`${key} ${next[key as keyof Settings]}`)
     }
   } else if (cmd === 'note' || cmd === 'notes') {
     await daemon()
@@ -623,7 +661,7 @@ try {
     const p = await api.send('POST', '/api/projects/forget', { name: rest[0] ?? '', path: target() })
     console.log(`${p.name} is off the board`)
   } else if (cmd === 'stop') {
-    console.log((await running()) ? (await api.send('POST', '/api/stop'), 'stopped') : 'not running')
+    console.log((await running()) ? (await api.send('POST', '/api/stop'), trayOn() ? 'stopped. The icon by the clock starts it again; `yap quit` ends both' : 'stopped') : 'not running')
   } else throw new Error(`no command ${cmd}; \`yap help\` lists them`)
 } catch (e: any) {
   console.error(`yap: ${e?.message ?? e}`)

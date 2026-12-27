@@ -1,0 +1,347 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { hostname } from 'node:os'
+import { basename, dirname, join, normalize, sep } from 'node:path'
+import { type ChatEvent, type Chats, rooted } from './chat'
+import type { Project } from './ports'
+import { type Sessions, norm } from './sessions'
+
+/** The browsers connected to this computer. Y1's `Links` in `src/bridge.ts` is one; a fake in the check. */
+export interface Browsers {
+  list(): { id: string; name: string; at: number; seen: number; on: boolean }[]
+  remove(id: string): unknown
+  offer(): Promise<{ link: string | null; code: string; until: number }>
+  status(): { relay: string | null; connected: boolean; name?: string }
+}
+
+export type AgentState = 'waiting' | 'working' | 'idle' | 'failed' | 'done'
+
+/** One agent on this computer, as the window and the tray show it. */
+export interface Agent {
+  id: string
+  /** `chat`: started from Rinai. `spawn`: started in the background by another. `session`: open in the person's own terminal. */
+  kind: 'chat' | 'session' | 'spawn'
+  name: string
+  project: string
+  state: AgentState
+  /** One line on what it is at, or its last word. */
+  doing: string
+  task: number | null
+  /** When it got into this state, so a list sorted by it holds still while an agent works. */
+  at: number
+  asks: { id: string; text: string }[]
+}
+
+export interface Detail extends Agent {
+  branch: string | null
+  pr: { number: number; url: string } | null
+  model: string
+  /** A message waiting for the turn to end. */
+  queued: string | null
+  /** The app it runs in its branch, when it does. */
+  run: { state: string; url: string | null } | null
+  /** Files it changed, for a session in a terminal, whose words yap never sees. */
+  files: string[]
+  /** What the window may do with it now. */
+  can: { say: boolean; stop: boolean; folder: boolean }
+  events: ChatEvent[]
+}
+
+// ---- Signing the page in
+
+const TICKET = 60_000
+const STAY = 30 * 24 * 60 * 60_000
+
+/**
+ * How a browser window gets to call this yap. Whoever holds the token asks for a ticket, a link good once and for a
+ * minute, and the browser that opens it gets a cookie. The cookie is signed with the token and nothing is kept, so
+ * a window left open works again after yap restarts, and a new token signs everyone out.
+ */
+export class Doors {
+  private tickets = new Map<string, number>()
+  /** Cookies are shared by every port of a host, so the name carries ours. */
+  readonly cookie: string
+
+  constructor(private token: string, port: number, private now: () => number = Date.now) {
+    this.cookie = `yap_${port}`
+  }
+
+  private sign = (body: string) => createHmac('sha256', this.token).update(`window ${body}`).digest('base64url')
+
+  ticket() {
+    for (const [t, until] of this.tickets) if (until <= this.now()) this.tickets.delete(t)
+    const t = randomBytes(24).toString('base64url')
+    this.tickets.set(t, this.now() + TICKET)
+    return t
+  }
+
+  /** A `Set-Cookie` for a ticket that is still good, which it no longer is after; null for any other. */
+  enter(ticket: string | null) {
+    const until = this.tickets.get(ticket ?? '')
+    this.tickets.delete(ticket ?? '')
+    if (!until || until <= this.now()) return null
+    const body = `${this.now() + STAY}.${randomBytes(9).toString('base64url')}`
+    return `${this.cookie}=${body}.${this.sign(body)}; Path=/; Max-Age=${STAY / 1000}; HttpOnly; SameSite=Strict`
+  }
+
+  /**
+   * Whether this request comes from the page, signed in. Another port on this computer is the same site to a
+   * browser, so SameSite alone lets its pages send the cookie: the browser's own word for where a request was made
+   * has to say it was ours, and a change has to carry our origin.
+   */
+  knows(req: Request) {
+    const host = req.headers.get('host')
+    const origin = req.headers.get('origin')
+    const site = req.headers.get('sec-fetch-site')
+    if (site !== null && site !== 'same-origin') return false
+    if (origin === null ? req.method !== 'GET' : origin !== `http://${host}`) return false
+    const value = (req.headers.get('cookie') ?? '').split(/;\s*/).find(c => c.startsWith(`${this.cookie}=`))?.slice(this.cookie.length + 1)
+    const cut = value?.lastIndexOf('.') ?? -1
+    if (!value || cut < 1) return false
+    const body = value.slice(0, cut)
+    const given = Buffer.from(value.slice(cut + 1)), right = Buffer.from(this.sign(body))
+    return given.length === right.length && timingSafeEqual(given, right) && Number(body.split('.')[0]) > this.now()
+  }
+}
+
+// ---- Who is here
+
+/** A finished agent stays in the list this long. */
+const KEPT = 24 * 60 * 60_000
+/** A session says when a turn starts, not when the person cuts it off: quiet this long, it isn't working. */
+const QUIET = 10 * 60_000
+
+const ORDER: AgentState[] = ['waiting', 'failed', 'working', 'idle', 'done']
+
+/** Waiting on you first, the longest wait on top; then the rest by state, newest first. */
+export const byNeed = (a: Agent, b: Agent) =>
+  ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || (a.state === 'waiting' ? a.at - b.at : b.at - a.at) || (a.id < b.id ? -1 : 1)
+
+const line = (s: string, max = 160) => {
+  const one = s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
+  return one.length > max ? `${one.slice(0, max - 1)}…` : one
+}
+
+export class Desk {
+  constructor(
+    private sessions: Pick<Sessions, 'list' | 'spawns' | 'inbox' | 'say' | 'stopSpawn'>,
+    private chats: Chats,
+    private projects: () => Project[],
+    private show: (path: string) => void = reveal,
+    private now: () => number = Date.now,
+  ) {}
+
+  private project = (path: string) => this.projects().find(p => norm(p.path) === norm(path))?.name ?? basename(path)
+
+  agents(): Agent[] {
+    const now = this.now()
+    const live = this.sessions.list()
+    const asked = new Map(this.sessions.inbox().map(m => [m.id, m.at]))
+    const asks = (s?: (typeof live)[number]) => (s?.unanswered ?? []).filter(q => q.to.includes('the user')).map(({ id, text }) => ({ id, text }))
+    const since = (qs: { id: string }[], or: number) => Math.min(...qs.map(q => asked.get(q.id) ?? or))
+
+    const spawns = this.sessions.spawns().filter(sp => !sp.done || now - sp.done < KEPT)
+    const theirs = new Map(live.map(s => [s.id.slice(0, 8), s]))
+    const out: Agent[] = spawns.map(sp => {
+      const s = theirs.get(sp.id)
+      theirs.delete(sp.id)
+      const open = sp.done ? [] : asks(s)
+      const last = sp.done ? sp.result : s?.doing || this.sessions.spawns(sp.id)[0]?.log?.at(-1)?.line
+      return {
+        id: sp.id, kind: 'spawn', name: line(sp.task, 120), project: this.project(s?.repo ?? sp.cwd),
+        state: open.length ? 'waiting' : !sp.done ? 'working' : sp.ok ? 'done' : 'failed',
+        doing: line(rooted(last ?? '', sp.cwd)), task: null, at: open.length ? since(open, now) : (sp.done ?? sp.started), asks: open,
+      }
+    })
+    for (const s of theirs.values()) {
+      const open = asks(s)
+      const working = !!s.busy && now - s.at < QUIET
+      out.push({
+        id: s.id, kind: 'session', name: s.name || `Session ${s.id.slice(0, 8)}`, project: this.project(s.repo),
+        state: open.length ? 'waiting' : working ? 'working' : 'idle',
+        doing: line(s.doing || (s.files.length ? `Changed ${s.files.at(-1)}` : '')), task: null,
+        at: open.length ? since(open, now) : working ? s.started : s.at, asks: open,
+      })
+    }
+    const known = new Set(this.projects().map(p => p.name))
+    for (const c of this.chats.list()) {
+      if (!known.has(c.project) || (!c.busy && now - c.at > KEPT)) continue
+      const events = this.chats.read(c.thread).events
+      const end = events.at(-1)
+      const said = events.findLast(e => e.kind === 'text' || (e.kind === 'error' && e.text !== 'stopped') || (c.busy && e.kind === 'tool'))
+      out.push({
+        id: c.thread, kind: 'chat', name: line(c.title, 120) || 'New chat', project: c.project,
+        state: c.busy ? 'working' : end?.kind === 'error' && end.text !== 'stopped' ? 'failed' : c.pr ? 'done' : 'idle',
+        doing: line(said?.text ?? ''), task: c.task, at: c.busy ? (events.findLast(e => e.kind === 'you')?.at ?? c.at) : c.at, asks: [],
+      })
+    }
+    return out.sort(byNeed)
+  }
+
+  private find(kind: string, id: string) {
+    const a = this.agents().find(a => a.kind === kind && a.id === id)
+    if (!a) throw Object.assign(new Error('That agent is gone.'), { status: 404 })
+    return a
+  }
+
+  /** One agent, with what it said after event `after`. */
+  read(kind: string, id: string, after = 0): Detail {
+    const a = this.find(kind, id)
+    const none = { branch: null, pr: null, model: '', queued: null, run: null, files: [] as string[], events: [] as ChatEvent[] }
+    if (kind === 'chat') {
+      const c = this.chats.read(id, after) as ReturnType<Chats['read']> & Partial<Pick<Detail, 'model' | 'queued' | 'run'>>
+      return { ...a, ...none, branch: c.branch, pr: c.pr, model: c.model ?? '', queued: c.queued ?? null, run: c.run ?? null, events: c.events, can: { say: true, stop: c.busy, folder: true } }
+    }
+    if (kind === 'session') {
+      const s = this.sessions.list().find(s => s.id === id)!
+      return { ...a, ...none, files: s.files.slice(-200).reverse(), can: { say: true, stop: false, folder: true } }
+    }
+    // A background agent is told once and works to its end: its task is the first event, its last word the last.
+    const sp = this.sessions.spawns(id)[0]!
+    const events: ChatEvent[] = [
+      { n: 1, at: sp.started, kind: 'you', text: sp.task },
+      ...(sp.log ?? []).map(l => ({ n: l.n + 1, at: l.at, kind: 'tool' as const, text: rooted(l.line, sp.cwd) })),
+    ]
+    if (sp.done) events.push({ n: sp.steps + 2, at: sp.done, kind: sp.ok ? 'text' : 'error', text: sp.result ?? '' }, { n: sp.steps + 3, at: sp.done, kind: 'done', text: '' })
+    return { ...a, ...none, events: events.filter(e => e.n > after), can: { say: !sp.done, stop: !sp.done, folder: true } }
+  }
+
+  /**
+   * What the person typed to an agent: a turn for a chat, a message for one that runs elsewhere, an answer with `re`.
+   * It says it came through yap's window and not more: an agent can read the token that opens one.
+   */
+  async say(kind: string, id: string, text: string, re?: string) {
+    this.find(kind, id)
+    if (kind === 'chat') {
+      const p = this.projects().find(p => p.name === this.chats.projectOf(id))
+      if (!p) throw new Error('That project is no longer in yap.')
+      return this.chats.say(p, text, id)
+    }
+    const s = this.sessions.list().find(s => s.id === id || (kind === 'spawn' && s.id.startsWith(id)))
+    if (!s) throw Object.assign(new Error("It can't hear you yet. Try again in a moment."), { status: 409 })
+    await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: 'the yap window' })
+  }
+
+  stop(kind: string, id: string) {
+    this.find(kind, id)
+    if (kind === 'chat') this.chats.stop(id)
+    else if (kind === 'spawn') this.sessions.stopSpawn(id)
+    else throw new Error('It runs in your own terminal: stop it there.')
+  }
+
+  folder(kind: string, id: string) {
+    this.find(kind, id)
+    const at = kind === 'chat' ? this.chats.folder(id) : kind === 'spawn' ? this.sessions.spawns(id)[0]!.cwd : this.sessions.list().find(s => s.id === id)!.top
+    if (!existsSync(at)) throw new Error("Its folder isn't there any more.")
+    this.show(at)
+  }
+
+  openProject(id: number) {
+    const p = this.projects().find(p => p.id === id)
+    if (!p || !existsSync(p.path)) throw new Error("That folder isn't there any more.")
+    this.show(p.path)
+  }
+}
+
+export const computer = () => hostname()
+
+// ---- This computer's screen
+
+const start = (cmd: string[]) => Bun.spawn(cmd, { stdio: ['ignore', 'ignore', 'ignore'], detached: true } as any).unref()
+
+/** A folder in Explorer, Finder or whatever there is. */
+export function reveal(path: string) {
+  start([process.platform === 'win32' ? 'explorer.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open', process.platform === 'win32' ? path.replace(/\//g, '\\') : path])
+}
+
+/** A link in the browser this person uses. */
+export function browse(link: string) {
+  if (!/^https?:\/\/[^\s"]+$/.test(link)) throw new Error('not a link')
+  start(process.platform === 'win32' ? ['rundll32', 'url.dll,FileProtocolHandler', link] : [process.platform === 'darwin' ? 'open' : 'xdg-open', link])
+}
+
+/** Edge or Chrome on this computer, which can open a page as a window of its own. */
+export function appBrowser(there: (p: string) => boolean = existsSync, env: Record<string, string | undefined> = process.env, platform: string = process.platform) {
+  if (platform === 'win32') {
+    const roots = [env['ProgramFiles(x86)'], env.ProgramFiles, env.LOCALAPPDATA].filter((r): r is string => !!r)
+    return ['Microsoft\\Edge\\Application\\msedge.exe', 'Google\\Chrome\\Application\\chrome.exe'].flatMap(exe => roots.map(r => `${r}\\${exe}`)).find(there) ?? null
+  }
+  if (platform === 'darwin') return ['Google Chrome', 'Microsoft Edge'].map(n => `/Applications/${n}.app/Contents/MacOS/${n}`).find(there) ?? null
+  return ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge'].map(n => Bun.which(n)).find(Boolean) ?? null
+}
+
+/**
+ * The window. It has a browser profile of its own, so it opens at its own size, remembers where it was put, and
+ * stays out of the person's tabs and history.
+ */
+export function openWindow(link: string, home: string, exe = appBrowser()) {
+  if (!exe) return void browse(link)
+  const profile = join(home, 'window')
+  start([exe, `--app=${link}`, `--user-data-dir=${profile}`, ...(existsSync(profile) ? [] : ['--window-size=440,720']), '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions'])
+}
+
+// The folder picker everyone knows, on top: a window from the background opens behind the others without an owner that is.
+const PICK = `
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System; using System.Runtime.InteropServices;
+[ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")] class Dlg {}
+[ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IItem {
+  void a(); void b(); void GetDisplayName(uint kind, [MarshalAs(UnmanagedType.LPWStr)] out string name); }
+[ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)] interface IDlg {
+  [PreserveSig] int Show(IntPtr owner); void a(); void b(); void c(); void d(); void e(); void SetOptions(uint o); void GetOptions(out uint o);
+  void f(); void g(); void h(); void i(); void j(); void k(); void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string t); void l(); void m(); void GetResult(out IItem item); }
+public static class Pick { public static string Run(IntPtr owner, bool show) {
+  var d = (IDlg)new Dlg(); uint o; d.GetOptions(out o); d.SetOptions(o | 0x20 | 0x40); d.SetTitle("Choose a project folder");
+  if (!show || d.Show(owner) != 0) return ""; IItem i; d.GetResult(out i); string p; i.GetDisplayName(0x80058000, out p); return p; } }
+'@
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+if ($env:YAP_DRY) { [Pick]::Run([IntPtr]::Zero, $false); 'ready'; exit }
+$f = New-Object Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false; FormBorderStyle = 'None'; Opacity = 0; Width = 1; Height = 1; StartPosition = 'CenterScreen' }
+$f.Show(); $f.Activate()
+[Pick]::Run($f.Handle, $true)
+$f.Close()`
+
+let picking: Promise<string | null> | undefined
+/** The folder a person picks on this computer's screen, or null when they close the box. One box at a time. */
+export function pickFolder(dry = false) {
+  return (picking ??= (async () => {
+    const cmd =
+      process.platform === 'win32'
+        ? ['powershell', '-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', Buffer.from(PICK, 'utf16le').toString('base64')]
+        : process.platform === 'darwin'
+          ? ['osascript', '-e', 'POSIX path of (choose folder with prompt "Choose a project folder")']
+          : ['zenity', '--file-selection', '--directory', '--title=Choose a project folder']
+    try {
+      const p = Bun.spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true, env: { ...process.env, ...(dry ? { YAP_DRY: '1' } : {}) } })
+      return (await new Response(p.stdout).text()).trim() || null
+    } catch {
+      throw new Error("There is no folder box on this computer. Type the folder's path.")
+    }
+  })().finally(() => (picking = undefined)))
+}
+
+// ---- The page
+
+const TYPES: Record<string, string> = { html: 'text/html; charset=utf-8', js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8', svg: 'image/svg+xml', ico: 'image/x-icon', woff2: 'font/woff2', txt: 'text/plain; charset=utf-8' }
+const APP = join(import.meta.dir, 'app')
+const ASSETS = join(import.meta.dir, '..', 'assets')
+
+/** A file of the page. Nothing in it is secret: what is, it asks the API for. */
+export async function page(path: string) {
+  const name = path.replace(/^\/app\/?/, '') || 'index.html'
+  const from = /^yap\.(svg|ico)$/.test(name) ? ASSETS : APP
+  const at = normalize(join(from, name))
+  const type = TYPES[name.split('.').pop() ?? '']
+  const file = Bun.file(at)
+  if (!type || !at.startsWith(from + sep) || !(await file.exists())) return new Response('not found', { status: 404 })
+  return new Response(file, {
+    headers: {
+      'content-type': type,
+      'cache-control': type === TYPES.woff2 ? 'max-age=86400' : 'no-cache',
+      'x-content-type-options': 'nosniff',
+      'referrer-policy': 'no-referrer',
+      'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    },
+  })
+}

@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite'
 import assert from 'node:assert/strict'
 import { YapLocal, YapError as LocalError, wakePrompt } from '../sdk/local'
 import { Yap, YapError } from '../sdk/remote'
-import { BEAT, Bridge, pair, remote } from './bridge'
+import { pair, remote } from './bridge'
 import { boardArgs, boardRpc, isSlug } from './board'
 import { carriedFrom, claudeArgs, skillPlugins } from './agent'
 import { Chats, fitted, rooted } from './chat'
@@ -48,6 +48,10 @@ function rig(reviews: boolean[], o: { gateOk?: boolean; plan?: object; hang?: bo
     diff: async () => o.diff ?? 'diff --git a/x b/x',
     changes: async () => ({ head: 'head1', commits: 0, messages: [], uncommitted: false, files: [] }),
     push: async () => ok,
+    tip: async () => 'base1',
+    behind: async () => 0,
+    update: async () => ({ state: 'current', files: [] }),
+    commit: async () => ok,
     pull: async () => ({ number: 1, url: 'https://github.test/pull/1' }),
     head: async () => 'reviewed1',
     landed: async () => o.landed ?? null,
@@ -826,7 +830,8 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   assert.equal(runs[0].cwd, '/repo')
   assert.equal(runs[0].readOnly, true, 'no edits unless asked')
   assert.equal(runs[0].chat.resume, false)
-  await assert.rejects(answer('chat', { project: 'app', text: 'and b?', thread }), /still answering/)
+  assert.deepEqual(await answer('chat', { project: 'app', text: 'and so?', thread }), { thread, queued: true }, 'a busy thread keeps one message')
+  assert.deepEqual(await answer('chat.unqueue', { thread }), { text: 'and so?', images: [] })
   finish({ ok: true, text: 'it reads a' })
   await until(async () => !((await answer('chat.read', { thread })) as any).busy)
   const read: any = await answer('chat.read', { thread, after: 1 })
@@ -1195,7 +1200,7 @@ assert.equal(rooted('Read /repo/src/a.ts and /repo2/b', '/repo', false), 'Read s
 assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts')
 
 // The remote bridge: a web call names a registered project, never a path, and sees nothing outside them. The
-// line answers what comes down it and comes back after a drop.
+// line it comes down is in line.check.ts.
 {
   const { store, ws } = rig([])
   const runs: any[] = []
@@ -1210,64 +1215,6 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   await assert.rejects(answer('spawn', { project: 'nope', text: 'x', cwd: '/elsewhere' }), /no project nope; .* app/)
   await assert.rejects(answer('join', {}), /no remote verb join/)
 
-  const sent: string[] = []
-  const lines: any[] = []
-  let later: { fn: () => void; ms: number }[] = []
-  let clock = 0
-  // Runs what is due up to `ms` from now, in order: heartbeats and reconnects alike.
-  const pass = (ms: number) => {
-    const end = clock + ms
-    for (;;) {
-      const next = later.filter(t => t.ms <= end).sort((a, b) => a.ms - b.ms)[0]
-      if (!next) break
-      later = later.filter(t => t !== next)
-      clock = next.ms
-      next.fn()
-    }
-    clock = end
-  }
-  const bridge = new Bridge({ relay: 'https://relay.test', device: 'd1', secret: 's' }, answer, (url, secret) => {
-    const l = { url, secret, pings: 0, closed: false, send: (t: string) => (t === 'ping' ? l.pings++ : sent.push(t)), close: () => (l.closed = true), onopen: null, onmessage: null, onclose: null } as any
-    lines.push(l)
-    return l
-  }, (fn, ms) => later.push({ fn, ms: clock + ms }), () => clock)
-  assert.equal(lines[0].url, 'wss://relay.test/connect?device=d1')
-  lines[0].onopen()
-  await lines[0].onmessage({ data: JSON.stringify({ id: 'c1', verb: 'projects' }) })
-  await lines[0].onmessage({ data: JSON.stringify({ id: 'c2', verb: 'notes', body: { project: 'nope' } }) })
-  assert.deepEqual(sent.map(t => JSON.parse(t)), [{ id: 'c1', answer: [{ name: 'app', base: 'main', board: null }] }, { id: 'c2', error: sent[1] && JSON.parse(sent[1]).error }])
-  assert.match(JSON.parse(sent[1]).error, /no project nope/)
-  lines[0].onclose()
-  assert.equal(bridge.connected, false)
-  pass(1000)
-  assert.equal(lines.length, 2, 'reconnected')
-  // A relay from before heartbeats never answers one, and its silence is not a dead line.
-  lines[1].onopen()
-  pass(BEAT * 5)
-  assert.equal(lines.length, 2)
-  assert.ok(lines[1].pings > 3)
-  // One that answers and then goes silent is a socket that died in its sleep: it never says so, and is replaced.
-  lines[1].onmessage({ data: 'pong' })
-  pass(BEAT * 2)
-  assert.equal(bridge.connected, true, 'not at the first late answer')
-  pass(BEAT * 2)
-  assert.equal(lines.length, 3, 'a dead line is replaced')
-  assert.equal(lines[1].closed, true)
-  lines[2].onopen()
-  lines[1].onclose() // the dead one, closing late, takes nothing with it
-  assert.equal(bridge.connected, true)
-  assert.equal(lines.length, 3)
-  // A dial that never opens is given up too.
-  lines[2].onclose()
-  pass(1000)
-  assert.equal(lines.length, 4)
-  pass(BEAT * 4)
-  assert.ok(lines.length > 4, 'a dial that hangs is tried again')
-  bridge.stop()
-  const n = lines.length
-  pass(BEAT * 10)
-  assert.equal(lines.length, n, 'stopped')
-
   // One more browser keeps the machine, and with it every browser already connected.
   const asked: string[] = []
   const said = (status: number) => async (url: string) => {
@@ -1275,7 +1222,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
     return url.endsWith('/pair') ? Response.json({ device: 'new', secret: 'n', code: 'c1' }) : status === 200 ? Response.json({ code: 'c2', app: 'https://web.test/agents' }) : new Response('{}', { status })
   }
   const had = { relay: 'https://relay.test', device: 'd1', secret: 's' }
-  assert.deepEqual(await pair(had.relay, had, said(200)), { ...had, code: 'c2', app: 'https://web.test/agents' })
+  assert.deepEqual(await pair(had.relay, had, said(200)), { ...had, code: 'c2' })
   assert.deepEqual(asked, ['https://relay.test/code'])
   assert.equal((await pair(had.relay, had, said(401))).device, 'new', 'unpaired there: a new machine')
   assert.equal((await pair('https://other.test', had, said(200))).device, 'new', 'another relay: a new machine')
@@ -1344,37 +1291,6 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.deepEqual(one.log.map((l: any) => [l.n, l.line]), [[2, 'Edit README.md']])
   assert.deepEqual(((await local(reg)('spawns', { cwd: '/repo', id: sp })) as any[])[0].log.length, 2)
   assert.deepEqual(new Sessions(ws, store, () => now).inbox().map(x => x.kind), ['question', 'spawn'], 'kept across a restart')
-}
-
-// The web client: claims once, keeps what it needs as JSON, waits for a spawn, and turns refusals into YapError.
-{
-  const calls: [string, any, string][] = []
-  let polls = 0
-  const relay: typeof fetch = (async (url: string, init: any) => {
-    const body = JSON.parse(init.body)
-    calls.push([url, body, init.headers.authorization ?? ''])
-    const ok = (data: unknown) => new Response(JSON.stringify(data), { status: 200 })
-    if (url.endsWith('/claim')) return ok({ token: 't0k' })
-    if (url.endsWith('/spawn')) return ok({ id: 'ab12cd34' })
-    if (url.endsWith('/chat')) return ok({ thread: 'th1' })
-    if (url.endsWith('/spawns'))
-      return ++polls === 1
-        ? new Response(JSON.stringify({ error: 'the machine is offline' }), { status: 503 })
-        : ok([{ id: body.id, done: polls >= 3 ? 5 : undefined, ok: true, result: 'did it', log: [{ n: 1, line: 'Read a.ts' }, { n: polls, line: `step ${polls}` }].filter(l => l.n > body.since) }])
-    return new Response(JSON.stringify({ error: 'no project nope' }), { status: 400 })
-  }) as any
-  const yap = await Yap.claim('https://relay.test/', 'dev1.c0de', relay)
-  assert.deepEqual(calls[0], ['https://relay.test/claim', { device: 'dev1', code: 'c0de' }, ''])
-  const again = Yap.from(JSON.parse(JSON.stringify(yap)), relay)
-  const { id } = await again.spawn('app', 'tidy')
-  assert.deepEqual(calls[1], ['https://relay.test/d/dev1/spawn', { project: 'app', text: 'tidy' }, 'Bearer t0k'])
-  const lines: string[] = []
-  assert.equal((await again.wait(id, { every: 0, onLine: l => lines.push(l) })).result, 'did it')
-  assert.deepEqual(lines, ['Read a.ts', 'step 2', 'step 3'], 'each line once, in order')
-  assert.equal(polls, 3, 'rode out a 503')
-  await assert.rejects(again.notes('nope'), (e: any) => e instanceof YapError && e.status === 400 && /no project nope/.test(e.message))
-  assert.deepEqual(await again.chat('app', 'why?', { edits: true }), { thread: 'th1' })
-  assert.deepEqual(calls.at(-1)!.slice(0, 2), ['https://relay.test/d/dev1/chat', { project: 'app', text: 'why?', edits: true }], 'chat goes out as the chat verb')
 }
 
 // YAP without the hooks: plain verbs, plain answers.

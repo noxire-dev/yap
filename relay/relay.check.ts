@@ -1,15 +1,21 @@
-// The relay in workerd, with the daemon's real Bridge on one end and web calls on the other: `bun run check`, ~10 s.
+// The relay in workerd, with the computer's real Links on one end and the real web client on the other: `bun run check`,
+// about 20 s. What an attacker who owns the relay can try is in src/line.check.ts.
 import assert from 'node:assert/strict'
+import { Database } from 'bun:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { Bridge, pair } from '../src/bridge'
+import { Yap, YapError } from '../sdk/remote'
+import { Links } from '../src/bridge'
+import { SqliteStore } from '../src/store'
 
-const port = 8799
+const port = 8791
 const relay = `http://127.0.0.1:${port}`
 const state = mkdtempSync(join(tmpdir(), 'yap-relay-'))
-const dev = Bun.spawn(['bun', 'x', 'wrangler', 'dev', '-c', 'wrangler.rinai.jsonc', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', state, '--show-interactive-dev-session=false'], {
+// The computer's clock runs ten times as fast here, and so does the relay's patience with it.
+const FAST = 10
+const dev = Bun.spawn(['bun', 'x', 'wrangler', 'dev', '-c', 'wrangler.rinai.jsonc', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', state, '--var', `QUIET:${50_000 / FAST}`, '--show-interactive-dev-session=false'], {
   cwd: import.meta.dir, stdout: 'ignore', stderr: 'ignore', stdin: 'ignore', windowsHide: true,
 })
 const until = async (what: string, ok: () => unknown) => {
@@ -19,49 +25,135 @@ const until = async (what: string, ok: () => unknown) => {
   }
   throw new Error(`never: ${what}`)
 }
-const call = async (path: string, token: string, body: object = {}) => {
-  const r = await fetch(`${relay}${path}`, { method: 'POST', headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) })
+const ask = async (method: string, path: string, token = '', body?: object) => {
+  const r = await fetch(`${relay}${path}`, { method, headers: { authorization: `Bearer ${token}` }, ...(body ? { body: JSON.stringify(body) } : {}) })
   return { status: r.status, body: (await r.json()) as any }
 }
-const claim = async (p: { device: string; code: string }) => (await call('/claim', '', p)).body.token as string
+const says = (status: number) => (e: any) => e instanceof YapError && e.status === status
+
+const ran: [string, any][] = []
+let hang = false
+const file = { text: null as string | null }
+const store = new SqliteStore(new Database(':memory:'))
+const computer = () =>
+  new Links({
+    file: { load: () => file.text, save: t => (file.text = t) },
+    store,
+    name: 'desk',
+    answer: async (verb, body: any) => {
+      ran.push([verb, body])
+      return hang ? new Promise(() => {}) : verb === 'chat.diff' ? { patch: 'é'.repeat(450_000) } : verb === 'sessions' || verb === 'chats' ? [] : { verb, size: body?.text?.length }
+    },
+    later: (fn, ms) => void setTimeout(fn, ms / FAST),
+  })
+let links = computer()
 
 try {
   await until('the relay is up', () => fetch(relay).then(r => r.ok, () => false))
+  assert.deepEqual((await ask('GET', '/')).body, { protocol: 'yap', version: 2 })
 
-  const first = await pair(relay, null)
-  assert.equal(first.app, 'https://rinai.dev/agents')
-  const one = await claim(first)
-  const hello = `/d/${first.device}/hello`
-  assert.equal((await call(hello, one)).status, 503, 'no machine yet')
+  // A code while the computer is not there is not spent, and the relay's half is good for five guesses.
+  const p = (await ask('POST', '/pair')).body
+  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
+  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
+  for (let i = 0; i < 5; i++) assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: 'nope' })).status, 403)
+  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 403, 'burned')
+  // A page or a yap from before the line was encrypted is told what to do, and spends nothing.
+  assert.equal((await ask('POST', '/claim', '', { device: p.device, code: p.code })).status, 410)
+  assert.match((await ask('POST', `/d/${p.device}/hello`, 'x', {})).body.error, /yap pair/)
+  assert.equal((await fetch(`${relay}/connect?device=${p.device}`, { headers: { upgrade: 'websocket', connection: 'upgrade' } })).status, 426)
 
-  // A machine that goes to sleep: upgraded, then never reads or answers another byte.
-  const dead = connect(port, '127.0.0.1')
-  dead.write(`GET /connect?device=${first.device} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${first.secret}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`)
-  await new Promise<void>(up => dead.once('data', () => (dead.pause(), up())))
+  const offer = await links.offer(relay)
+  assert.equal(offer.link, null, 'no page of ours for this relay, and it does not get to name one')
+  await until('the computer is up', () => links.status().connected)
+  const saved = await Yap.pair(relay, offer.code, 'Chrome')
+  assert.equal(saved.name, 'desk')
+  await assert.rejects(Yap.pair(relay, offer.code, 'again'), says(403), 'a code works once')
+  const { device, secret } = JSON.parse(file.text!)
+  assert.equal((await ask('POST', '/code', 'wrong', { device })).status, 401)
 
-  // It wakes and dials again. The dead socket is still there, and calls go to the new one.
-  let hang = false
-  const bridge = new Bridge(first, async verb => (hang ? new Promise(() => {}) : { verb }))
-  await until('the bridge is up', () => bridge.connected)
-  assert.deepEqual(await call(hello, one), { status: 200, body: { verb: 'hello' } })
+  // Two of one code at the same moment: one gets it.
+  const { code } = (await ask('POST', '/code', secret, { device })).body
+  const race = await Promise.all([1, 2, 3, 4].map(() => ask('POST', '/claim', '', { v: 2, device, code })))
+  assert.deepEqual(race.map(r => r.status).sort(), [200, 403, 403, 403])
 
-  // A second browser, and the first still works.
-  const second = await pair(relay, first)
-  assert.equal(second.device, first.device)
-  const two = await claim(second)
-  assert.equal((await call(hello, two)).status, 200)
-  assert.equal((await call(hello, one)).status, 200, 'the first browser is still connected')
-  assert.equal((await call('/code', 'wrong', { device: first.device })).status, 401)
-  assert.equal(await claim(second), undefined, 'a code works once')
+  const yap = new Yap(saved)
+  await until('on', () => yap.status === 'on')
+  assert.deepEqual(await yap.call('hello'), { verb: 'hello' } as any)
+  // Four images' worth up, a big diff down.
+  const big = 'x'.repeat(20_000_000)
+  assert.equal(((await yap.call('chat', { text: big })) as any).size, big.length)
+  assert.equal(((await yap.call('chat.diff')) as any).patch.length, 450_000)
+  let states = 0
+  yap.watch('state', null, () => states++)
+  await until('pushed', () => states)
 
-  // The machine leaves mid-call: the page hears it now, not after 25 s.
+  // A second browser, and the first is still there.
+  const second = new Yap(await Yap.pair(relay, (await links.offer()).code, 'Phone'))
+  await until('on', () => second.status === 'on')
+  assert.equal(yap.status, 'on')
+  assert.deepEqual(links.list().map(b => [b.name, b.on]), [['Chrome', true], ['Phone', true]])
+
+  // The computer leaves mid-call: the page hears it now, not after half a minute.
   hang = true
   const at = Date.now()
-  const cut = call(hello, one)
-  await Bun.sleep(300)
-  bridge.stop()
-  assert.equal((await cut).status, 503)
-  assert.ok(Date.now() - at < 5000, 'at once')
+  ran.length = 0
+  const cut = yap.call('hello').then(() => null, e => e)
+  await until('it runs', () => ran.some(r => r[0] === 'hello'))
+  links.stop()
+  assert.ok(says(503)(await cut))
+  assert.ok(Date.now() - at < 6000, 'at once')
+  assert.equal(yap.status, 'away')
+  hang = false
+
+  // Left for later: listed, cancelled, and the rest done in order when it is back.
+  ran.length = 0
+  await yap.hold({ text: 'one' }, 'held-0001')
+  await yap.hold({ text: 'two' }, 'held-0002')
+  await yap.hold({ text: 'three' }, 'held-0003')
+  await yap.hold({ text: 'one' }, 'held-0001')
+  assert.deepEqual((await yap.held()).map(h => h.id), ['held-0001', 'held-0002', 'held-0003'])
+  assert.deepEqual(await second.held(), [], 'only its own')
+  await assert.rejects(second.unhold('held-0002'), says(404))
+  await yap.unhold('held-0002')
+  for (let i = 0; i < 18; i++) await second.hold({ text: 'x' })
+  await assert.rejects(second.hold({ text: 'x' }), says(429))
+  for (const h of await second.held()) await second.unhold(h.id)
+  assert.equal((await fetch(`${relay}/d/${device}/held/held-0009`, { method: 'PUT', headers: { authorization: `Bearer ${saved.token}` }, body: 'x'.repeat(1_100_000) })).status, 413)
+
+  // A computer that goes to sleep: upgraded, then never reads or answers another byte.
+  const dead = connect(port, '127.0.0.1')
+  const dial = () => dead.write(`GET /connect?v=2&device=${device} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nAuthorization: Bearer ${secret}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`)
+  const told: string[] = []
+  second.onStatus(s => told.push(s))
+  dial()
+  await new Promise<void>(up => dead.once('data', () => (dead.pause(), up())))
+  await Bun.sleep(7000)
+  assert.equal(second.status, 'away', 'the relay gives it up by itself')
+  assert.ok(!told.includes('on'))
+  await assert.rejects(second.call('hello'), says(503))
+
+  // It wakes and dials again: everybody is back without doing a thing.
+  links = computer()
+  await until('back', () => yap.status === 'on' && second.status === 'on')
+  await until('taken', async () => !(await yap.held()).length && ran.filter(r => r[0] === 'chat').length === 2)
+  assert.deepEqual(ran.filter(r => r[0] === 'chat').map(r => r[1].text), ['one', 'three'])
+  // The first look, and one more on the new line.
+  await until('still watching', () => states >= 2)
+  // Left while it is there: taken at once.
+  await yap.hold({ text: 'four' })
+  await until('taken', () => ran.some(r => r[1]?.text === 'four'))
+
+  // One browser out, then all of them.
+  links.remove(saved.id)
+  await until('told', () => yap.status === 'revoked')
+  assert.equal((await ask('GET', `/d/${device}/held`, saved.token)).status, 401)
+  const gone = new Yap(saved)
+  await until('a removed browser is told so when it dials', () => gone.status === 'revoked')
+  assert.equal(second.status, 'on')
+  assert.equal(await links.unpair(), true)
+  await until('told', () => second.status === 'revoked')
+  assert.equal((await ask('POST', '/code', secret, { device })).status, 401)
   dead.destroy()
   console.log('relay ok')
 } finally {

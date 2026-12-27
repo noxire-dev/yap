@@ -17,6 +17,7 @@ export class SqliteStore implements Store {
     db.run('CREATE TABLE IF NOT EXISTS chat (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS spawn (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS to_user (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)')
+    db.run('CREATE TABLE IF NOT EXISTS answer (browser TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, data TEXT, PRIMARY KEY (browser, id))')
     db.run('CREATE TABLE IF NOT EXISTS setting (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS note (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, ts INTEGER NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL)')
   }
@@ -88,6 +89,11 @@ export class SqliteStore implements Store {
   chats = () => (this.db.query('SELECT data FROM chat').all() as { data: string }[]).map(r => r.data)
   saveChat = (id: string, data: string) => void this.db.query('INSERT OR REPLACE INTO chat (id, data) VALUES (?, ?)').run(id, data)
   dropChat = (id: string) => void this.db.query('DELETE FROM chat WHERE id = ?').run(id)
+
+  answer = (browser: string, id: string) => this.db.query('SELECT data FROM answer WHERE browser = ? AND id = ?').get(browser, id) as { data: string | null } | null
+  saveAnswer = (browser: string, id: string, at: number, data: string | null) =>
+    void this.db.query('INSERT OR REPLACE INTO answer (browser, id, at, data) VALUES (?, ?, ?, ?)').run(browser, id, at, data)
+  dropAnswers = (before: number) => void this.db.query('DELETE FROM answer WHERE at < ?').run(before)
 
   spawns = () => (this.db.query('SELECT data FROM spawn ORDER BY n').all() as { data: string }[]).map(r => r.data)
   setting = (key: string) => (this.db.query('SELECT value FROM setting WHERE key = ?').get(key) as { value: string } | null)?.value ?? null

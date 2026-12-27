@@ -9,6 +9,10 @@ export interface Project {
   gate: string
   workers: number
   running: boolean
+  /** Runs once in a chat's new worktree, before its agent starts. Set on this computer only. */
+  setup?: string
+  /** Runs the project's app, on the port in `PORT`. Set on this computer only. */
+  dev?: string
   /** `owner/repo` on the tracker, when the repo has a GitHub remote. */
   tracker: string | null
   /** A gate command guessed from the repo, offered when `gate` is empty. */
@@ -107,6 +111,10 @@ export interface Store {
   chats(): string[]
   saveChat(id: string, data: string): void
   dropChat(id: string): void
+  /** What a browser's call was answered, by its id; `data` null while it runs. Null when there was no such call. */
+  answer(browser: string, id: string): { data: string | null } | null
+  saveAnswer(browser: string, id: string, at: number, data: string | null): void
+  dropAnswers(before: number): void
   /** Messages sessions left for the user, each an opaque JSON blob, oldest first. */
   userMessages(): string[]
   /** Adds one and drops all but the newest `keep`. */
@@ -166,6 +174,17 @@ export interface Workspace {
    * `messages` what they say, oldest first.
    */
   changes(dir: string, base: string): Promise<{ head: string; commits: number; messages: string[]; uncommitted: boolean; files: Change[] }>
+  /** The commit a chat's branch is measured against and updated from: `base` here, or on origin when that is ahead. `fetch` asks origin first. */
+  tip(dir: string, base: string, fetch?: boolean): Promise<string>
+  /** How many commits `tip` has that the worktree lacks. Local and cheap. */
+  behind(dir: string, tip: string): Promise<number>
+  /**
+   * Fetch, and merge `base` into a clean worktree. On conflicts `files` are the ones, and the tree is as it was, or
+   * holds the half-done merge with `leave`.
+   */
+  update(dir: string, base: string, leave?: boolean): Promise<{ state: 'updated' | 'current' | 'conflicts'; files: string[] }>
+  /** Commit everything in a worktree for an agent that can't, with no hook run. `sha` when there was something. Refuses a merge with conflicts in it, `left` being the files. */
+  commit(dir: string, message: string): Promise<Ran & { sha?: string; left?: string[] }>
   /** Push the commit to `branch` on origin. Never forces and never prompts; gives up after five minutes. */
   push(dir: string, sha: string, branch: string): Promise<Ran>
   /** The pull request for `branch` on `slug`, opened when it has none yet. */
@@ -198,8 +217,18 @@ export interface AgentRun {
   peer?: string
   /** Which agent runs it, on the user's own plan for it. Claude Code when not said. */
   agent?: Agent
-  /** A chat turn: Claude Code keeps the session, the first turn names it and every later one resumes it. */
-  chat?: { session: string; resume: boolean; system: string }
+  /** The agent's own names for these; its default when not said. */
+  model?: string
+  effort?: string
+  /**
+   * A chat turn: the agent keeps the session and every later turn resumes it. Claude Code takes `session` as its name
+   * on the first; Codex names its own and says it through `onSession`.
+   */
+  chat?: { session: string; resume: boolean; system: string; onSession?: (id: string) => void }
+  /** A folder of the chat's own outside the worktree, which it may use: attached images, and Codex's temp files. */
+  tmp?: string
+  /** Paths in `tmp` to show the agent with the prompt. */
+  images?: string[]
   /**
    * The run's only tools: this MCP server's, and no built-in one (no Read, no Bash). Nothing asks, nothing else
    * runs, and no settings file widens it.
@@ -215,6 +244,14 @@ export interface AgentRun {
 }
 
 export type Agent = 'claude' | 'codex'
+
+/** An agent installed here, as a browser offers it. The first model is its default. */
+export interface AgentInfo {
+  id: Agent
+  name: string
+  models: { id: string; name: string }[]
+  efforts: string[]
+}
 
 export interface AgentRunner {
   run(o: AgentRun): Promise<{ ok: boolean; text: string; data?: any }>

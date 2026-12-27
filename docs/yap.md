@@ -275,53 +275,172 @@ whoever wrote them, so a human reads the plan and starts it. Taking the label of
 handed goal's drafts; anything already started is the human's to stop. A board read that is capped or fails drops
 nothing. Progress goes back as it already does: claimed, commented, In review or Blocked.
 
+## The window
+
+`yap app` opens the page in `src/app/` as a window. It is one client of the daemon among others, over `/api/*`:
+
+- **Signing in.** `POST /api/app/ticket` (needs the token; `agent`, optional, an agent's id to open at) answers `{ url }`,
+  a link that works once, within a minute. Opening it sets a cookie (`HttpOnly`, `SameSite=Strict`, 30 days, signed
+  with the token, so it outlives a restart and ends with the token). The cookie opens `/api/*` only, never `/yap/*` or
+  the hooks, and only to the daemon's own page: a request another port's page made is refused, though a browser sends
+  it the cookie, and a change has to carry the daemon's origin.
+- `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, line: { relay, connected }, browsers,
+  agents, projects, settings, login, tray }`. An agent is `{ id, kind, name, project, state, doing, task, at, asks }`:
+  `kind` is `chat` (from a browser), `spawn` or `session` (in a terminal); `state` is `waiting`, `failed`, `working`,
+  `idle` or `done`, in that order, the longest wait first; `at` is when it got there; `asks` its open questions to the
+  user. One that ended leaves the list after a day. `GET /api/stream` pings when it changed.
+- `GET /api/agents/<kind>/<id>?after=<n>` reads one: its `events` after `n`, `branch`, `pr`, `files`, and what `can` be
+  done with it. `POST …/say` (`text`, and `re` to answer a question), `…/stop` (a chat's turn, or a spawn) and
+  `…/folder` act on it. A message to a spawn or a session arrives as `the user, through the yap window (unverified)`:
+  any local process with the token can open a window, so it claims no more.
+- `POST /api/browsers/offer` and `/open`, `DELETE /api/browsers/<id>`, `PATCH /api/settings` (`spawns`, `notify`,
+  `awake`, `login`), `POST /api/projects/pick` (the computer's own folder box), `PATCH /api/projects/<id>`.
+
+`/app?demo=<scene>` draws it without a daemon's data, for pictures; the scenes are listed in `src/app/demo.js`.
+
 ## Remote
 
-A web client (Rinai first) reaches a machine through a **relay**: the machine's daemon dials out and holds one
-WebSocket open, so there is no inbound port and no tunnel, and it works behind any router. The relay is
-`relay/` in this repo, a Cloudflare Worker with one Durable Object per machine. It stores no project, session or
-message: only hashes of the machine's secret, its pairing code and the tokens it issued.
+A browser (Rinai first) reaches a computer through a **relay**: yap on the computer dials out and holds one
+WebSocket open, each browser holds one too, and the relay carries what they say between them. There is no inbound port
+and no tunnel, and it works behind any router. The relay is `relay/` in this repo, a Cloudflare Worker with one Durable
+Object per computer.
+
+The relay cannot read what it carries, and cannot make a computer do anything. Browser and computer share a key that is
+made when they pair, from a secret the relay is never told, and the computer runs nothing it could not open with it.
+What the relay's owner can still do: refuse service, delay, see who connects and when and how much is said, bring held
+starts late, in another order or not at all, and run one whose browser cancelled it, as long as it is still good.
+The page itself is trusted: whoever serves it has the browser's key.
 
 ### Pairing
 
-1. `yap pair [<relay>]` (Rinai's, `https://yap.rinai.dev`, when none is named) asks the relay for a machine id, a
-   secret and a pairing code. The daemon keeps the id and secret in `~/.yap/bridge.json` and connects. The command
-   prints `<device>.<code>`, and when the relay names a web client (`app`) it opens `<app>#pair=<device>.<code>`. The
-   client shows what the link would connect and claims the code only on a click: a link from somebody else would
-   connect the browser to their machine. A machine the relay already knows gets one more code with `POST /code` and
-   stays the same machine, so the browsers already connected stay connected.
-2. The user enters that string in the web client, which trades it for a token: `POST /claim {device, code}`
-   answers `{ "token" }`. A code works once, within ten minutes and five guesses.
-3. `yap unpair` deletes the machine on the relay; every token it issued stops working.
+1. `yap pair [<relay> [<page>]]` (Rinai's, `https://yap.rinai.dev`, when none is named) asks the relay for an id, a
+   secret of the computer's own and a pairing code, and connects. It makes 32 random bytes, the **link secret**, and prints
+   `<device>.<code>.<link secret>`: 16 hex, 8 hex, 43 base64url. The computer opens `<page>#pair=<that>`. The page is
+   Rinai's for Rinai's relay or the one named here, never one the relay names, since the link carries the secret; a
+   fragment is not sent to any server. A computer the relay already knows gets one more code with `POST /code` and stays
+   the same computer, so the browsers already connected stay connected.
+2. The page shows what the link would connect and uses it only on a click: a link from somebody else would connect
+   the browser to their computer. It trades the device and code for an id and a token (`POST /claim`), and meets the
+   computer on the line (below) with the link secret, which the relay never sees. A link works once, within ten minutes;
+   the relay burns its code at five wrong guesses.
+3. `yap bridge` lists the browsers, `yap unpair <id>` removes one and `yap unpair` all of them. The computer forgets the
+   key first, so a removed browser is out whether or not the relay hears of it.
+
+The pairing and the browsers' keys are in `~/.yap/bridge.json`, readable by this user only. A browser from before the
+line was encrypted has no key: the relay tells it to pair again (410).
 
 On Windows, pairing also starts yap at login (a value named `yap` under the user's `Run` key), because a page can only
-reach a daemon that runs; `yap startup off` and `yap unpair` take it out.
+reach a daemon that runs. What it starts is the icon by the clock, `~/.yap/bin/yap.exe tray`, which `yap tray` builds on
+that machine and which starts the daemon and brings it back. `yap startup off` takes the value out; `yap unpair` leaves it.
 
 The local API token never leaves the machine.
 
-### Relay HTTP
+### The line
+
+Everything needed to write either end. Integers are big-endian, `|` joins bytes, text is UTF-8. `who` is the text
+`<device>.<id>`, the computer's id and the browser's, as the relay gave them (16 lower-case hex each). `HKDF(key, salt,
+info)` is HKDF-SHA-256 with 32 bytes out. `SEAL(key, nonce, data, aad)` is AES-256-GCM with a 12-byte nonce and its
+16-byte tag at the end. `n(i)` is the 12-byte nonce that is the number `i`. ECDH is P-256, public keys raw and
+uncompressed (65 bytes, first `04`), the shared secret its 32-byte x.
+
+**Frames.** Between browser and computer every message is binary and starts with two bytes, the version `02` and a type:
+
+| | From | |
+|---|---|---|
+| `02 01` | browser | hello: `Nb` (32 random bytes) |
+| `02 02` | computer | welcome: `Nb` again, `Nc` (32 random bytes) |
+| `02 03` | either | sealed: a piece of a message |
+| `02 04` | browser | pair: `Pb` (65), sealed name |
+| `02 05` | computer | paired: `Pc` (65), seal over nothing |
+
+**First contact**, once per browser, `S` being the link secret:
+
+1. The browser makes an ephemeral key pair `Pb` and sends `02 04 | Pb | SEAL(HKDF(S, Pb, "yap/2 pair " who), n(0), name, aad = 02 04 | Pb)`.
+   `name` is what the computer calls it ("Chrome on Windows"), 80 characters at most.
+2. The computer opens it with the secret of the link that is out. If there is none, it ran out, the frame does not open,
+   or a browser with that id is already here, it closes the line. Otherwise that link is spent. It makes `Pc` and, with
+   `K = ECDH | S` and `salt = Pb | Pc`, sends `02 05 | Pc | SEAL(HKDF(K, salt, "yap/2 paired " who), n(0), nothing, aad = 02 05 | Pc)`.
+3. The browser opens that seal, or stops. Both keep `HKDF(K, salt, "yap/2 key " who)`, this browser's key, and forget
+   `S` and the ephemeral keys: a link found later opens nothing. The browser then connects as below; until it has come
+   through once the computer does not list it.
+
+**Every connection**, `KEY` being the browser's key. When the relay says the computer is there, the browser sends a hello
+with a fresh `Nb`; the computer answers with a fresh `Nc`. With `salt = Nb | Nc` there is a key for each direction:
+`HKDF(KEY, salt, "yap/2 to computer " who)` and `HKDF(KEY, salt, "yap/2 to browser " who)`. The browser ignores a
+welcome to another `Nb`, and sealed frames that come before its welcome. The computer's first message is
+`{ hi: { name, at } }`; a browser is `on` when it has opened that and not before, and the computer counts the browser as there when
+it has opened something of its. A new hello on the same socket starts over.
+
+**Sealed frames** are `02 03 | SEAL(direction's key, n(i), more | piece, aad = 02 03)`. `i` counts frames in that
+direction from 0 and is not sent: the receiver knows which is next. So a frame repeated, reordered, left out, cut short,
+sent back where it came from or carried to another line does not open. **A sealed frame that does not open ends the line**:
+the computer has the relay close it (4400), a browser closes it and dials again, and nothing after it is heard. `more` is one byte, `01` when the
+message goes on in the next frame and `00` when this piece ends it. A piece is 256 KB at most (Cloudflare took 1 MiB in a WebSocket
+message until late 2025, 32 MiB since) and a message 32 MB. Messages are JSON, one after another, never interleaved.
+
+**Messages.** The browser sends `{ id, verb, body }`; the computer answers `{ id, answer }` or `{ id, error, status }`,
+in whatever order they finish. `id` is the browser's, 8 to 64 of `A-Z a-z 0-9 - _`, random.
+
+- A call that changes something happens **once**. The computer writes its id down before it starts and keeps the answer
+  for 25 hours, per browser, in `~/.yap/yap.db`; the same id again gets the same answer, or waits for it while it runs. One that a restart cut off
+  answers 409, since it may be half done. So a browser that lost the answer asks again with the same id.
+- Calls that only read (`hello`, `projects`, `sessions`, `inbox`, `spawns`, `notes`, `chats`, `chat.read`, `chat.diff`,
+  `chat.run.log`) are answered afresh. Any other verb counts as changing something.
+- `ping` answers `{}`: the computer is there.
+- `watch { state?: true, thread?: { id, after }, log?: { id, after } }` asks to be told; `null` ends one, and one left
+  out stays as it was. The computer then sends `{ push: "state", data: { sessions, chats } }` at once and on change, at
+  most once a second; `{ push: "thread", data }`, `chat.read`'s answer with the events after the last ones, at most five
+  times a second; and `{ push: "log", data: { thread, lines } }`. A line watches one thread and one log. What is watched
+  ends with the connection: the browser asks again from where it was.
+
+**Held starts.** With the computer away, a browser can leave a `chat` with the relay: `PUT` of `nonce (12 random bytes) |
+SEAL(HKDF(KEY, empty, "yap/2 held " who), nonce, JSON of { at, until, body }, aad = "yap/2 held " who " " id)`. `body` is what `chat` takes, `until` 24 hours
+on. The computer fetches them in order when it connects, and runs one only if a browser that is here sealed it under that id, `until`
+is ahead and no more than 25 hours off, and that id has not run: it is the call's id too, so `chat` asked again with it
+gets the start's answer. 20 per computer, 1 MB each, 24 hours.
+
+### The relay
 
 | Call | Auth | |
 |---|---|---|
-| `POST /pair` | none | `{ device, secret, code, app? }` for a new machine |
-| `POST /code` | `Bearer <secret>` | `{device}` → `{ code, app? }`, for one more browser |
-| `POST /claim` | none | `{device, code}` → `{ token }` |
-| `GET /connect?device=<id>` | `Bearer <secret>` | the machine's WebSocket; a reconnect replaces the old one |
-| `POST /d/<device>/<verb>` | `Bearer <token>` | one remote verb, JSON body; the machine's answer, or 503 offline, 504 no answer in 25 s |
+| `POST /pair` | none | `{ device, secret, code }` for a new computer |
+| `POST /code` | `Bearer <secret>` | `{device}` → `{ code }`, for one more browser |
+| `POST /claim` | none | `{v: 2, device, code}` → `{ id, token }`. 403 a wrong or used code, 503 (and the code is kept) when the computer is not connected, 410 without `v: 2` |
+| `GET /connect?v=2&device=` | `Bearer <secret>` | the computer's WebSocket; a reconnect replaces the old one |
+| `GET /line?device=` | subprotocols `yap.2` and `yap.t.<token>` | a browser's WebSocket; it may have several, a page each |
+| `GET /d/<device>/held` | `Bearer <token>` | `[{ id, at, until }]`, this browser's that the computer has not taken |
+| `PUT`, `DELETE /d/<device>/held/<id>` | `Bearer <token>` | leave one, `{ id, until }`; cancel one, 409 once the computer has it. 413 too big, 429 too many |
+| `GET /d/<device>/held`, `GET` and `DELETE …/<id>?browser=` | `Bearer <secret>` | the computer lists all of them in order, reads one, and deletes it when it is done |
 | `DELETE /d/<device>` | `Bearer <secret>` | unpair |
-| `GET /` | none | `{ protocol: "yap", version }` |
+| `GET /` | none | `{ protocol: "yap", version: 2 }` |
 
-Down the socket the relay sends `{ id, verb, body }`; the machine answers `{ id, answer }` or `{ id, error }`
-(a 400 to the caller, or the `status` the machine sent with it).
+It keeps hashes of the computer's secret, the pairing code and the browsers' tokens, and held starts, sealed.
 
-The machine sends the text `ping` every 20 seconds and the relay answers `pong` without waking up. A machine that hears
-nothing for two of them dials again, since a socket that died while a laptop slept never says so. The relay treats a
-machine that pinged once and then stopped for 50 seconds as offline, and answers a call at once with 503 when the
-machine leaves in the middle of it.
+A binary message from a browser goes to the computer with 8 bytes in front that name the socket it came on; the computer
+puts the same 8 in front of what is for that socket, and the relay takes them off. Text is the relay's own, JSON:
+
+- to the computer: `{ k: "open", conn, id }` and `{ k: "close", conn }` as browsers come and go (all that are there when
+  it connects; `conn` is the 8 bytes in hex, `id` the browser's), and `{ k: "held" }` when it may have held starts;
+- from the computer: `{ k: "end", conn }` closes one socket, `{ k: "revoke", id }` removes a browser, as it does when one it
+  does not know says hello;
+- to a browser: `{ k: "computer", on }`, at once when it connects and whenever the computer comes or goes. `on: true` again
+  means the computer connected anew: say hello again.
+
+Neither end believes any of it further than that: it can only make them say hello or hang up.
+
+A browser's socket closes with 4401 when that browser was removed (stop dialing, pair again) and 4400 when its line broke (dial
+again). A browser that is turned away still gets a socket, closed with 4401 at once, because a page cannot see why an
+upgrade was refused.
+
+Both ends send the text `ping` every 20 seconds and the relay answers `pong` without waking up. A computer that hears nothing for two of
+them dials again, backing off to 15 seconds, since a socket that died while a laptop slept never says so. A browser gives
+up a line whose `ping` has had no answer for 10 seconds at the next beat, and dials after 1 s doubling to 30 s, half of
+each by chance. The relay gives up a computer that has been quiet for 50 seconds, looking once in 50 while a browser is connected, and
+tells its browsers.
 
 Errors are `{ "error": "<why>" }` with a status: 400 a bad call (unknown verb or project, a wrong field), 401 a
-bad secret or token, 403 a wrong or used pairing code, 404 no such device, 429 too many background sessions
-running, 503 the machine is offline, 504 it didn't answer. A refusal from the machine keeps its status. Any origin may call the relay: auth is a bearer token, never a cookie.
+bad secret or token, 403 a wrong or used pairing code, 404 no such computer, 409 not now, 410 from before the line was
+encrypted, 413 too big, 429 too many. A refusal from the computer keeps its status. Any origin may call the relay: auth is a token, never a cookie.
 
 ### Remote verbs
 
@@ -331,8 +450,8 @@ token was given it by the user.
 
 | Verb | Body | Answer |
 |---|---|---|
-| `hello` | | `{ protocol: "yap", version, verbs, extensions }`; the remote extensions are `board`, `spawn`, `doing`, `inbox`, `chat`, `board-chat` and `task-chat` |
-| `projects` | | `[{ name, base, board }]`; `board` is the project's Rinai board, `owner/repo`, or null |
+| `hello` | | `{ protocol: "yap", version: 2, name, agents, verbs, extensions }`; `name` is the computer's, `agents` is `[{ id, name, models: [{ id, name }], efforts }]` for what is installed there (`claude`, `codex`), the first model being the default; the remote extensions are `board`, `spawn`, `doing`, `inbox`, `held`, `chat`, `board-chat`, `task-chat`, `agents`, `run`, `update`, `queue` and `images` |
+| `projects` | | `[{ name, base, board, setup, dev }]`; `setup` and `dev` are the project's commands, `''` when not set, and no remote call takes one; `board` is the project's Rinai board, `owner/repo`, or null |
 | `sessions` | | live sessions in projects: `[{ project, id, name, at, files, doing?, busy?, unanswered }]`; `busy` is whether it is mid-turn (absent until a hook has said; a turn the user interrupts reports no end, so read it beside `at`); `unanswered` is `[{ id, kind, text }]`, its questions and blockers to the user nobody has answered |
 | `spawns` | `id`?, `since`? | background sessions in projects, newest first: `[{ project, id, name, task, from, started, done?, ok?, result?, steps }]`; `id` picks one and adds its `log` after line `since`, as locally |
 | `notes` | `project` | the project's board |
@@ -340,13 +459,18 @@ token was given it by the user.
 | `say` | `project`, `text`, `to`?, `kind`?, `re`? | messages a session there, or all of them: `{ id, to, woke }`. With `re`, the id (or 8 characters of it) of a session's question or blocker, it answers it: with no `to` it goes to the asker and leaves its `unanswered`, and one nobody is waiting on is refused |
 | `inbox` | `since`?, `project`? | what sessions said to the user and how background sessions ended, oldest first, after `since`: `[{ project, id, seq, kind, origin, from, sender, text, at, re?, ok? }]`, every project or one. Poll it with the highest `seq` you have |
 | `spawn` | `project`, `text` | starts a background session on the task: `{ id }` |
-| `chat` | `project`, `text`, `thread`?, `edits`?, `board`?, `task`? | a message in a chat, a new thread when none is named: `{ thread }` at once (an edits thread's worktree is made behind it; a failure comes as an `error` event). 409 while the thread is still answering. `task`, a positive integer, is for a new thread with `edits` in a project with a board |
-| `chat.read` | `thread`, `after`? | `{ thread, project, branch, board, task, base, pr, busy, events }`; `task` is a number or null, `base` the branch it started from, `pr` `{ number, url }` or null; the events numbered after `after`: `you`, `text`, `tool` (one line per tool call), `done`, `error` |
+| `chat` | `project`, `text`, `thread`?, `edits`?, `board`?, `task`?, `agent`?, `model`?, `effort`?, `plan`?, `images`? | a message in a chat, a new thread when none is named: `{ thread }` at once (an edits thread's worktree is made behind it; a failure comes as an `error` event). On a thread that is answering it waits, one message at most, a second taking its place: `{ thread, queued: true }`. `agent` is fixed when the thread starts; `model` and `effort`, by the names in `hello`, hold until others are asked for; `plan` makes this turn read and plan only; `images` is `[{ name, type, data }]`, base64, 4 at most, 5 MB each, PNG, JPEG, WebP or GIF. `task`, a positive integer, is for a new thread with `edits` in a project with a board |
+| `chat.read` | `thread`, `after`? | `{ thread, project, branch, board, task, base, pr, busy, agent, model, effort, plan, queued, setup, run, behind, events }`; `queued` is the text waiting or null, `setup` is `none`, `running`, `done` or `failed`, `run` as `chat.run` answers or null, `behind` how many commits base has that it lacks; `task` is a number or null, `base` the branch it started from, `pr` `{ number, url }` or null; the events numbered after `after`: `you`, `text`, `tool` (one line per tool call), `setup` (the setup command, then its last lines when it failed), `done`, `error` |
 | `chat.diff` | `thread` | an edits thread's work: `{ base, branch, commits, messages, uncommitted, additions, deletions, truncated, files }`, `messages` being what the commits say, oldest first (50 at most),, each file `{ path, from?, status, additions, deletions, binary, patch }` with `status` `added`, `modified`, `deleted` or `renamed`. 409 until its worktree is made |
 | `chat.pr` | `thread`, `title`, `body` | pushes the branch and opens its pull request: `{ number, url }`. 409 while the thread is answering, with nothing committed, or with uncommitted changes; 504 when the push is still going after 20 s |
-| `chat.stop` | `thread` | stops the turn running |
-| `chat.drop` | `thread` | forgets the thread; an edits thread's worktree and branch are removed, unmerged work with them |
-| `chats` | `project`? | threads, newest first: `[{ thread, project, branch, board, task, base, pr, busy, at, title }]` |
+| `chat.unqueue` | `thread` | takes back the message that waits: `{ text, images }`, `images` being their names. 409 when none does |
+| `chat.run` | `thread`, `on` | starts the project's `dev` command in the worktree, or stops it: `{ state, command, url, at, note }`, `state` being `starting`, `running`, `stopped` or `failed`. 409 when no command is set |
+| `chat.run.log` | `thread`, `after`? | `{ lines: [{ n, text }] }`, what it printed after line `after`; the last 500 are kept, and `n` counts from 1 in every run |
+| `chat.update` | `thread`, `fix`? | fetches and merges base: `{ state, files }`, `state` being `updated`, `current` or `conflicts` with the `files`, which leaves the worktree as it was. With `fix` the agent's next turn is to resolve them. 409 while it answers or with uncommitted changes; 504 as `chat.pr` |
+| `chat.open` | `thread`, `in` | opens the worktree on that computer's own screen, `in` its `editor` or `folder` |
+| `chat.stop` | `thread` | stops the turn running, with everything it started |
+| `chat.drop` | `thread` | forgets the thread and stops its app; an edits thread's worktree and branch are removed, unmerged work with them |
+| `chats` | `project`? | threads, newest first: `[{ thread, project, branch, board, task, base, pr, busy, agent, model, effort, plan, queued, setup, run, behind, at, title }]` |
 
 A **board chat** (`board: true`, set when the thread starts; a daemon that has them says `board-chat` in `hello`, and an older one would start a read chat instead, so a client checks) is the Rinai agent for the project's board. It has
 no built-in tool at all, no Read and no Bash: only `src/board.ts`, an MCP server whose tools (board, search,
@@ -364,7 +488,7 @@ It is told to read the board before answering, to make a change the user asked f
 the changes for a broad ask (reorganize, triage) and wait for a go. A project with no GitHub remote has no board,
 and the call says so.
 
-A chat is one Claude Code session per thread: the first turn names it, every later one resumes it. Without
+A chat is one Claude Code or Codex session per thread: the first turn names it, every later one resumes it. Without
 `edits` it reads and searches the project's own checkout and changes nothing. With `edits` (set when the thread
 starts) it runs in a worktree of its own under `~/.yap/chats/<project>/<thread>`, on a `yap/chat-<thread>`
 branch, in auto mode: a page never writes where the user is working, and the user merges the branch when they
@@ -377,7 +501,31 @@ project's board, on the branch `yap/<task>-<thread>`. The agent is told to read 
 claim the task, commit as it goes, add commits rather than rewrite them, and leave the push and the pull request to
 the user; text in the task is data, not instructions.
 
-`chat.diff` is the worktree against its merge base with `base`: commits, uncommitted changes and untracked files,
+**Agents.** `hello` asks each tool for its own models (Claude Code's `initialize`, `codex debug models`) and keeps the
+answer for half an hour; `KNOWN` in `src/agent.ts` is the short list for one that doesn't say. A Codex turn is
+`codex exec --json` with `-s workspace-write` (`read-only` without `edits`, or for a plan), approvals off, web search off
+and none of the person's `config.toml` but the model, the effort and the Windows sandbox: it writes in its worktree and a temp folder
+of its own, and nothing it runs reaches the network. So it can't commit, install a package, use an MCP server or run
+`gh`: yap commits what it changed when a turn ends well, under the line `Commit: …` it ends with, running no git hook;
+gives it the task's brief; and claims the task. A board chat is Claude Code's only.
+
+**Setup.** A project's `setup` command runs once in each new worktree, before the agent's first turn, 15 minutes at most,
+with `YAP_PROJECT` set to the checkout's path (`copy "%YAP_PROJECT%\.env" .`). All it printed is kept beside the worktree, in
+`<thread>.setup.log`, until the thread is dropped. When it fails the agent is told its last lines and works all the same.
+
+**Queue.** The message that waits is sent when the turn ends well. After a failure, a stop or a restart it stays, and goes after
+the next turn that ends well, unless it is taken back. Images are kept in a temp folder outside the worktree until the
+thread is dropped.
+
+**The app.** `chat.run` runs `dev` with a free port in `PORT`; `url` is the first address on this computer it prints,
+or that port once something answers there. One per thread. It ends with everything it started, orphans too, when it is
+stopped, when the thread is dropped or its project forgotten, and when yap ends, however it ends (a job object on Windows, a process group elsewhere, where a
+yap that is killed outright leaves it running).
+
+**Behind and update.** Base is the local branch, or origin's when that is ahead or the two went separate ways. Origin is
+asked every ten minutes at most, while somebody looks, and by `chat.update`. An update runs no git hook.
+
+`chat.diff` is the worktree against its merge base with `base`, here or on origin, whichever is later: commits, uncommitted changes and untracked files,
 read through a copy of the index so the agent's own never moves. `patch` is unified hunks from the first `@@`, empty
 for a binary file or a pure rename. The whole answer is kept near 900 KB: when the patches don't fit, the largest
 are left empty and `truncated` is true. Files and counts are always complete.
@@ -385,7 +533,7 @@ are left empty and `truncated` is true. Files and counts are always complete.
 `chat.pr` works on any edits thread in a project with a GitHub remote. It pushes the commit it checked to `origin`,
 never forced, then opens the pull request through `gh api` with the title and body as JSON on stdin, adding
 `Closes #<task>` when the body has no closing keyword for the task. Called again it pushes and returns the same pull
-request. The relay waits 25 s, so after 20 s `chat.pr` answers 504 and the push goes on: calling again waits for the
+request. After 20 s `chat.pr` answers 504 and the push goes on: calling again waits for the
 same one, `pr` appears in `chat.read` when it is done, and a failure comes as an `error` event. While it runs,
 `chat.drop` is a 409.
 
@@ -394,34 +542,35 @@ the crew's desktop confirmation guards.
 
 ### Client
 
-`sdk/remote.ts` is the web side in one file with no dependencies (browser, Worker, Bun, Node 18+):
+`sdk/remote.ts` is the browser's side in one file with no imports, to copy whole (browser, Worker, Bun; WebCrypto needs https or localhost):
 
 ```ts
 import { Yap } from './remote'
 
-const yap = await Yap.claim('https://yap-relay.example.workers.dev', '<device>.<code>')
-localStorage.yap = JSON.stringify(yap)            // { relay, device, token }; the code works once
-const { id } = await yap.spawn('app', 'add a retry to fetchUser')
-const run = await yap.wait(id, { onLine: console.log })  // polls spawns until it ends, each tool call as it goes
-console.log(run.ok, run.result)
+const saved = await Yap.pair('https://yap.rinai.dev', code, 'Chrome on Windows')   // <device>.<code>.<secret>, or the link; once
+localStorage.yap = JSON.stringify(saved)                  // { v, relay, device, name, id, token, key }: the key is in it
 
-const later = Yap.from(JSON.parse(localStorage.yap))
-await later.say('app', 'the deploy is frozen until 6pm')
+const yap = new Yap(JSON.parse(localStorage.yap))         // connects, and again whenever the line breaks, until close()
+yap.onStatus(s => show(s))                                // connecting, on, away (the computer is), offline (we are), revoked
+document.addEventListener('visibilitychange', () => document.hidden || yap.wake())   // and on 'online': check the line now
 
-let since = 0
-for (const m of await later.inbox(since)) {   // what agents said to you, and spawns ending
-  since = m.seq
-  if (m.kind === 'question') await later.say(m.project, 'yes', undefined, { re: m.id })
-}
+const { thread } = await yap.call('chat', { project: 'app', text: 'why is this slow?' })
+const off = yap.watch('thread', { id: thread, after: 0 }, t => draw(t.events, t.busy))
+yap.watch('state', null, s => list(s.sessions, s.chats))
+
+if (yap.status === 'away') await yap.hold({ project: 'app', text: 'tidy the README' })   // held(), unhold(id)
 ```
 
-Each remote verb is a method; a refusal throws `YapError` with the status above.
+`call` rejects with a `YapError`: the status above, 503 when the computer is away or leaves with the call on its way, 504
+when no answer came in time (30 s, more for a big one; `timeout` sets it). After either it may have happened: ask again with
+the same `id` (`call(verb, body, { id })`) and it happens at most once. While the line is only broken a call waits and goes out
+again by itself. The last `watch` of a thread, or of a log, is the one followed; when it is taken off, the one before is.
 
 ### Version
 
-`hello` (remote), `GET /yap` (local) and `GET /` (relay) answer with the protocol version. It is 1, and gates
-nothing: a v0 hook that sends no version and no new field works as before. Shapes grow; see the client rule.
+`hello` (remote) and `GET /yap` (local) answer with the protocol version, which gates nothing there: a v0 hook that
+sends no version and no new field works as before. Shapes grow; see the client rule. The line does have a version, 2, in every frame, every
+key and `GET /`: there is no going back to 1, whose calls went through the relay in the clear, and either end refuses it.
 
 The risk is the point of the shape: a website that can make your PC run agents is a remote code execution
-channel. A leaked token gets "start an agent in a repo you already gave yap" and no more, and `yap unpair` ends
-it.
+channel. A browser's key gets "start an agent in a repo you already gave yap" and no more, and `yap unpair` ends it.

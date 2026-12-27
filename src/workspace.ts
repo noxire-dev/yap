@@ -25,6 +25,13 @@ const git = (cwd: string, ...args: string[]) => sh(['git', ...args], cwd)
 
 const GATE_TIMEOUT = 15 * 60_000
 const PUSH_TIMEOUT = 5 * 60_000
+const FETCH_TIMEOUT = 60_000
+/** Nobody is at the machine to answer a sign-in prompt, git's own or the credential manager's window. */
+const ASK_NOBODY = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
+/** The hooks can live in the worktree (husky), where a sandboxed agent writes: its edit must not run outside its sandbox. */
+const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null']
+/** A remote's URL can carry a token, and this text goes to the web. */
+const bare = (log: string) => log.replace(/\/\/[^/@\s]+@/g, '//')
 
 /** `git diff-tree --raw --numstat -z` and the same diff's patch, as one list. Both list the files in one order. */
 function changesOf(listed: string, patch: string): Change[] {
@@ -123,7 +130,7 @@ export class LocalWorkspace implements Workspace {
     const tree = await this.tree(dir)
     if (!tree.ok) throw new Error(`git add: ${tree.log}`)
     const [head, committed] = (await must('rev-parse', 'HEAD', 'HEAD^{tree}')).trim().split(/\s+/)
-    const from = (await must('merge-base', base, head)).trim()
+    const from = await this.fork(dir, base, head)
     // Two fixed trees, so both reads agree whatever the agent does meanwhile. diff-tree, not diff: the user's own
     // diff settings (noprefix, an external tool, color) don't reach it.
     const diff = ['diff-tree', '-r', '-M', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '-U3']
@@ -136,16 +143,73 @@ export class LocalWorkspace implements Workspace {
     return { head, commits: Number(count), messages: words.split('\0').map(m => m.trim()).filter(Boolean), uncommitted: tree.log !== committed, files: changesOf(listed, patch) }
   }
 
+  /** Where the branch at `head` left `base`: the later of here and origin, since an update merges whichever is ahead. */
+  private async fork(dir: string, base: string, head: string) {
+    const at = async (ref: string) => {
+      const r = await git(dir, 'merge-base', ref, head)
+      return r.ok ? r.log : null
+    }
+    const [here, there] = await Promise.all([at(`refs/heads/${base}`), at(`refs/remotes/origin/${base}`)])
+    if (!here && !there) throw new Error(`git merge-base: the branch shares nothing with ${base}`)
+    if (!here || !there || here === there) return (here ?? there)!
+    return (await git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
+  }
+
+  async tip(dir: string, base: string, fetch = false) {
+    if (!existsSync(dir)) throw new Error('the worktree is gone from this machine')
+    if (fetch && (await git(dir, 'remote', 'get-url', 'origin')).ok) {
+      const r = await sh(['git', 'fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], dir, ASK_NOBODY, AbortSignal.timeout(FETCH_TIMEOUT))
+      // A base that was never pushed is only here.
+      if (!r.ok && !/couldn't find remote ref/i.test(r.log)) throw new Error(`git fetch: ${bare(r.log) || 'no answer'}`)
+    }
+    const refs = new Map((await git(dir, 'for-each-ref', '--format=%(refname) %(objectname)', `refs/heads/${base}`, `refs/remotes/origin/${base}`)).log.split(/\r?\n/).map(l => l.split(' ') as [string, string]))
+    const here = refs.get(`refs/heads/${base}`)
+    const there = refs.get(`refs/remotes/origin/${base}`)
+    if (!here && !there) throw new Error(`there is no branch ${base}`)
+    if (!here || !there || here === there) return (here ?? there)!
+    // Commits here that were never pushed count, unless the two went separate ways: a pull request lands on origin's.
+    return (await git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
+  }
+
+  async behind(dir: string, tip: string) {
+    const r = await git(dir, 'rev-list', '--count', `HEAD..${tip}`)
+    return r.ok ? Number(r.log) || 0 : 0
+  }
+
+  async update(dir: string, base: string, leave = false) {
+    const tip = await this.tip(dir, base, true)
+    if ((await git(dir, 'merge-base', '--is-ancestor', tip, 'HEAD')).ok) return { state: 'current' as const, files: [] }
+    // Asked first without touching a file, where git can: an app running in the worktree doesn't see a merge come and go.
+    const ahead = leave ? null : await this.conflicts(dir, 'HEAD', tip)
+    if (ahead?.length) return { state: 'conflicts' as const, files: ahead }
+    const merge = await git(dir, ...NO_HOOKS, 'merge', '--no-edit', '-m', `Merge ${base}`, tip)
+    if (merge.ok) return { state: 'updated' as const, files: [] }
+    const files = (await git(dir, 'diff', '--name-only', '--diff-filter=U', '-z')).out.split('\0').filter(Boolean)
+    if (!files.length || !leave) await git(dir, 'merge', '--abort')
+    if (!files.length) throw new Error(`git merge: ${merge.log}`)
+    return { state: 'conflicts' as const, files }
+  }
+
+  async commit(dir: string, message: string): Promise<Ran & { sha?: string; left?: string[] }> {
+    const add = await git(dir, 'add', '-A')
+    if (!add.ok) return add
+    const merging = (await git(dir, 'rev-parse', '--quiet', '--verify', 'MERGE_HEAD')).ok
+    if (merging) {
+      const marks = (await git(dir, 'diff', '--cached', '--check')).out.split(/\r?\n/).filter(l => l.includes('leftover conflict marker'))
+      const left = [...new Set(marks.map(l => l.replace(/:\d+: .*/, '')))]
+      if (left.length) return { ok: false, log: `conflicts are left in ${left.join(', ')}`, left }
+    } else if ((await git(dir, 'diff', '--cached', '--quiet')).ok) return { ok: true, log: '' }
+    const r = await git(dir, ...NO_HOOKS, 'commit', '-m', message)
+    return r.ok ? { ok: true, log: '', sha: await this.head(dir) } : { ok: false, log: `git commit: ${r.log}` }
+  }
+
   async push(dir: string, sha: string, branch: string) {
-    // Nobody is at the machine to answer a sign-in prompt, git's own or the credential manager's window.
-    const env = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
-    const push = sh(['git', 'push', 'origin', `${sha}:refs/heads/${branch}`], dir, env, AbortSignal.timeout(PUSH_TIMEOUT))
+    const push = sh(['git', 'push', 'origin', `${sha}:refs/heads/${branch}`], dir, ASK_NOBODY, AbortSignal.timeout(PUSH_TIMEOUT))
     // A helper git leaves behind can hold the output open past the kill, so the wait ends on its own clock.
     let timer: Timer | undefined
     const late = new Promise<Ran>(r => (timer = setTimeout(() => r({ ok: false, log: 'it took more than five minutes' }), PUSH_TIMEOUT)))
     const r = await Promise.race([push, late]).finally(() => clearTimeout(timer))
-    // A remote's URL can carry a token, and this text goes to the web.
-    return { ok: r.ok, log: r.log.replace(/\/\/[^/@\s]+@/g, '//') }
+    return { ok: r.ok, log: bare(r.log) }
   }
 
   async pull(slug: string, pr: { branch: string; base: string; title: string; body: string }) {
