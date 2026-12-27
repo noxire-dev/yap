@@ -127,12 +127,13 @@ export class LocalWorkspace implements Workspace {
     // Two fixed trees, so both reads agree whatever the agent does meanwhile. diff-tree, not diff: the user's own
     // diff settings (noprefix, an external tool, color) don't reach it.
     const diff = ['diff-tree', '-r', '-M', '--no-ext-diff', '--no-textconv', '--no-color', '--submodule=short', '-U3']
-    const [count, listed, patch] = await Promise.all([
+    const [count, words, listed, patch] = await Promise.all([
       must('rev-list', '--count', `${from}..${head}`),
+      must('log', '--reverse', '--no-color', '--format=%B%x00', `${from}..${head}`),
       must(...diff, '--raw', '--numstat', '-z', from, tree.log),
       must('-c', 'diff.suppressBlankEmpty=false', ...diff, '-p', from, tree.log),
     ])
-    return { head, commits: Number(count), uncommitted: tree.log !== committed, files: changesOf(listed, patch) }
+    return { head, commits: Number(count), messages: words.split('\0').map(m => m.trim()).filter(Boolean), uncommitted: tree.log !== committed, files: changesOf(listed, patch) }
   }
 
   async push(dir: string, sha: string, branch: string) {

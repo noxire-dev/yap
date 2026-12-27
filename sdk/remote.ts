@@ -110,6 +110,8 @@ export interface ChatDiff {
   base: string
   branch: string
   commits: number
+  /** What the commits say, oldest first. Absent from a yap before 2026-12-27's second release. */
+  messages?: string[]
   uncommitted: boolean
   additions: number
   deletions: number

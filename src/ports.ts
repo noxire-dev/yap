@@ -162,9 +162,10 @@ export interface Workspace {
   diff(repo: string, base: string, branch: string): Promise<string>
   /**
    * A worktree as it is (commits, uncommitted changes, untracked files) against its merge base with `base`, without
-   * touching its index. `head` is its commit, `commits` how many it has since the merge base.
+   * touching its index. `head` is its commit, `commits` how many it has since the merge base and
+   * `messages` what they say, oldest first.
    */
-  changes(dir: string, base: string): Promise<{ head: string; commits: number; uncommitted: boolean; files: Change[] }>
+  changes(dir: string, base: string): Promise<{ head: string; commits: number; messages: string[]; uncommitted: boolean; files: Change[] }>
   /** Push the commit to `branch` on origin. Never forces and never prompts; gives up after five minutes. */
   push(dir: string, sha: string, branch: string): Promise<Ran>
   /** The pull request for `branch` on `slug`, opened when it has none yet. */

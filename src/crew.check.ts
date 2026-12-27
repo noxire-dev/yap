@@ -46,7 +46,7 @@ function rig(reviews: boolean[], o: { gateOk?: boolean; plan?: object; hang?: bo
     mergeBase: async () => true,
     commitAll: async () => ok,
     diff: async () => o.diff ?? 'diff --git a/x b/x',
-    changes: async () => ({ head: 'head1', commits: 0, uncommitted: false, files: [] }),
+    changes: async () => ({ head: 'head1', commits: 0, messages: [], uncommitted: false, files: [] }),
     push: async () => ok,
     pull: async () => ({ number: 1, url: 'https://github.test/pull/1' }),
     head: async () => 'reviewed1',
@@ -983,7 +983,7 @@ assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true)
   const pulls: any[] = []
   const cleaned: string[][] = []
   let finish: (r: { ok: boolean; text: string }) => void = () => {}
-  let work = { head: 'c0', commits: 0, uncommitted: true, files: [] as Change[] }
+  let work = { head: 'c0', commits: 0, messages: [] as string[], uncommitted: true, files: [] as Change[] }
   let pushed: Promise<{ ok: boolean; log: string }> = Promise.resolve(ok)
   let late = () => {}
   ws.slug = async () => null
@@ -1162,6 +1162,8 @@ assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true)
   const c = await ws.changes(wt, 'main')
   assert.deepEqual([git(wt, 'status', '--porcelain'), git(wt, 'ls-files', '-s')], [status, index], "the agent's index didn't move")
   assert.deepEqual([c.head, c.commits, c.uncommitted], [head, 1, true])
+  assert.deepEqual(c.messages, [git(wt, 'log', '-1', '--format=%B').trim()])
+  assert.equal((await ws.changes(wt, 'main')).messages.length, c.commits)
   const by = Object.fromEntries(c.files.map(f => [f.path, f]))
   const shape = (p: string) => [by[p].status, by[p].additions, by[p].deletions, by[p].binary]
   assert.equal(c.files.length, 6)
