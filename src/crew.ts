@@ -1,5 +1,5 @@
 import { homedir } from 'node:os'
-import { basename, join, resolve } from 'node:path'
+import { basename, isAbsolute, join, resolve } from 'node:path'
 import type { AgentRunner, Card, Goal, Project, Store, Ticket, Tracker, Workspace } from './ports'
 import { norm } from './sessions'
 
@@ -355,13 +355,28 @@ export class Crew {
     for (const p of twice) this.store.patchProject(p.id, { name: this.nameOf(p.path) })
   }
 
-  /** The project for the repo `input` sits in, added if it is new. `init` makes a repo of a plain directory. */
+  /**
+   * The project for the repo `input` sits in, added if it is new. `init` makes a repo of a plain directory. What is
+   * wrong with a path comes as `code` too, for the window to say in its own words.
+   */
   async openProject(input: string, init = false) {
-    const dir = resolve(input.trim().replace(/^["']|["']$/g, '').replace(/^~(?=[\\/]|$)/, homedir()))
-    if (init && !(await this.ws.root(dir))) await this.ws.init(dir)
-    const path = await this.ws.root(dir)
-    const base = path && (await this.ws.branch(path))
-    if (!path || !base) throw new Error(`${dir} is not inside a git repo on a branch. \`yap init\` makes it one`)
+    const wrong = (code: string, why: string) => Object.assign(new Error(why), { code })
+    const typed = input.trim().replace(/^["']|["']$/g, '').trim().replace(/^~(?=[\\/]|$)/, homedir())
+    // `resolve` would take anything less for a place inside the folder yap itself runs in.
+    if (!isAbsolute(typed)) throw wrong('no_path', "Type the folder's whole path")
+    const dir = resolve(typed)
+    const is = this.ws.at(dir)
+    if (is === 'nothing') throw wrong('no_folder', `There is no folder ${dir}`)
+    if (is === 'file') throw wrong('not_folder', `${dir} is a file, not a folder`)
+    const begun = async () => {
+      const root = await this.ws.root(dir)
+      return root && (await this.ws.begun(root)) ? root : null
+    }
+    if (init && !(await begun())) await this.ws.init((await this.ws.root(dir)) ?? dir)
+    const path = await begun()
+    if (!path) throw wrong('no_history', `${dir} has no history yet: it needs git and a first commit, which \`yap init\` makes`)
+    const base = await this.ws.branch(path)
+    if (!base) throw new Error(`${path} is not on a branch: switch to one first`)
     const known = this.store.projects().find(p => norm(p.path) === norm(path))
     if (known) return known
     const p = this.store.addProject({
@@ -378,16 +393,19 @@ export class Crew {
     return p
   }
 
-  /**
-   * Take a project off the board, by name or by a path inside its repo. Refused while any of its tickets is
-   * queued or running. Its worktrees are removed; ticket branches stay in the repo.
-   */
-  async forgetProject(name: string, input: string) {
+  /** The project of that name, or of the repo a path is in, when it can be taken off the board: none of its tickets is queued or running. */
+  async forgettable(name: string, input: string) {
     const path = name ? null : await this.ws.root(resolve(input))
     const p = this.store.projects().find(p => (name ? p.name === name : p.path === path))
     if (!p) throw new Error(`no project ${name || input}`)
     const busy = this.store.tickets().filter(t => t.project_id === p.id && ['todo', 'working', 'review', 'gate'].includes(t.status))
     if (busy.length) throw new Error(`${p.name} has ${busy.length} ticket${busy.length === 1 ? '' : 's'} queued or running; drop them first`)
+    return p
+  }
+
+  /** Take a project off the board. Its worktrees are removed; ticket branches stay in the repo. */
+  async forgetProject(name: string, input: string) {
+    const p = await this.forgettable(name, input)
     // Worktrees go; branches stay, so unmerged work is still in the repo.
     for (const t of this.store.tickets()) if (t.project_id === p.id && t.status !== 'merged') await this.ws.cleanup(p.path, this.dir(p, t.id))
     await this.ws.cleanup(p.path, this.dir(p, 'gate'))

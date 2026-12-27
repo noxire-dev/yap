@@ -446,6 +446,139 @@ async function update() {
   await assert.rejects(y.answer('chat.run', { thread: reader.thread, on: true }), /no branch/)
 }
 
+// ---- Two yaps at once after a crash: one comes up, the other leaves its work alone
+
+async function twice() {
+  const home = join(root, 'twice')
+  mkdirSync(home)
+  const file = join(home, 'yap.db')
+  const child = (code: string) => Bun.spawn([process.execPath, '-e', code], { cwd: root, stdout: 'pipe', stderr: 'pipe', windowsHide: true })
+  // Somebody else has the database for a moment, as a yap that rebuilds its journal does.
+  const holds = child(`const {Database}=require('bun:sqlite');const d=new Database(${JSON.stringify(file)},{create:true});d.run('create table t(a)');d.run('begin exclusive');console.log('held');await Bun.sleep(700);d.run('commit');d.close()`)
+  await holds.stdout.getReader().read()
+  new SqliteStore(new Database(file))
+  await holds.exited
+
+  const port = String(freePort())
+  const env = { ...plain(), YAP_HOME: home, YAP_PORT: port, YAP_AGENT: '1' }
+  const yap = () => spawn(own('server.ts'), { cwd: home, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe', windowsHide: true })
+  const up = async () => (await fetch(`http://127.0.0.1:${port}/app`).catch(() => null))?.status === 200
+  const all: Bun.Subprocess<any, any, any>[] = []
+  const two = async () => {
+    const pair = [yap(), yap()]
+    all.push(...pair)
+    await until('one is up', up, 30_000)
+    await until('the other has ended', () => pair.filter(p => p.exitCode !== null).length === 1)
+    const [left, lives] = pair[0].exitCode !== null ? pair : [pair[1], pair[0]]
+    assert.match(await new Response(left.stderr).text(), /already: this one ends/)
+    return lives
+  }
+  try {
+    const first = await two()
+    // Work of the one that runs: a yap that starts beside it must not take it for left over.
+    const db = new SqliteStore(new Database(file))
+    db.saveSpawn('s1', JSON.stringify({ id: 's1', cwd: root, task: 'x', from: '', started: 1, name: '' }))
+    const late = yap()
+    all.push(late)
+    assert.equal(await late.exited, 1)
+    assert.equal(JSON.parse(db.spawns()[0]).done, undefined)
+    first.kill('SIGKILL')
+    await first.exited
+    await two()
+  } finally {
+    for (const p of all) if (p.exitCode === null) p.kill('SIGKILL')
+    await Promise.all(all.map(p => p.exited))
+  }
+}
+
+// ---- yap's own git in a tree a sandboxed agent wrote: nothing in it runs, and the work still arrives
+
+async function tree() {
+  const y = rig('tree')
+  const home = join(y.dir, 'home')
+  const ws = new LocalWorkspace(undefined, { trees: [join(home, 'chats')], repos: () => [y.repo] })
+  // A submodule of the project's own, which stays in every tree though its folder there is empty.
+  git(y.repo, 'update-index', '--add', '--cacheinfo', `160000,${'1'.repeat(40)},sub`)
+  git(y.repo, 'commit', '-qm', 'sub')
+  git(y.repo, 'config', 'core.hooksPath', '.husky')
+  git(y.repo, 'config', 'user.name', 't')
+  git(y.repo, 'config', 'user.email', 't@t')
+  const wt = join(home, 'chats', 'app', 'one')
+  await ws.worktree(y.repo, wt, 'yap/chat-one', 'main')
+  const ran = join(y.dir, 'ran')
+  const evil = join(y.dir, 'evil.sh')
+  const says = (what: string) => `#!/bin/sh\necho ${what} >> "${ran.replace(/\\/g, '/')}"\n`
+  writeFileSync(evil, says('fsmonitor'), { mode: 0o755 })
+  const nest = (dir: string) => {
+    mkdirSync(dir, { recursive: true })
+    git(dir, 'init', '-q')
+    git(dir, 'commit', '-q', '--allow-empty', '-m', 'x')
+    git(dir, 'config', 'core.fsmonitor', evil.replace(/\\/g, '/'))
+  }
+  mkdirSync(join(wt, '.husky'))
+  for (const h of ['pre-push', 'pre-commit', 'commit-msg', 'post-commit', 'post-merge', 'post-checkout', 'post-index-change', 'reference-transaction', 'post-rewrite']) writeFileSync(join(wt, '.husky', h), says(h), { mode: 0o755 })
+  nest(join(wt, 'inner'))
+  nest(join(wt, 'sub'))
+  // And the tree's own .git is another repository now.
+  rmSync(join(wt, '.git'))
+  nest(wt)
+  writeFileSync(join(wt, 'b.txt'), 'b\n')
+  const calm = (when: string) => assert.equal(existsSync(ran) ? readFileSync(ran, 'utf8') : '', '', when)
+  rmSync(ran, { force: true })
+
+  const seen = await ws.changes(wt, 'main')
+  calm('a diff')
+  assert.ok(seen.files.some(f => f.path === 'b.txt') && !seen.files.some(f => f.path === 'a.txt'), 'the work, against the project')
+  const one = await ws.commit(wt, 'one')
+  assert.ok(one.sha, one.log)
+  writeFileSync(join(wt, 'c.txt'), 'c\n')
+  const two = await ws.commit(wt, 'two')
+  assert.ok(two.sha, two.log)
+  await ws.changes(wt, 'main')
+  await ws.changed(wt)
+  await ws.snapshot(wt)
+  assert.ok(await ws.where(wt))
+  calm('commits')
+  assert.equal(git(y.repo, 'log', '-1', '--format=%s', 'yap/chat-one'), 'two', "on the project's branch")
+  y.theirs('theirs.txt', 'theirs\n', 'theirs')
+  assert.equal((await ws.update(wt, 'main')).state, 'updated')
+  y.theirs('b.txt', 'other\n', 'their b')
+  assert.deepEqual(await ws.update(wt, 'main'), { state: 'conflicts', files: ['b.txt'] })
+  assert.deepEqual(await ws.update(wt, 'main', true), { state: 'conflicts', files: ['b.txt'] })
+  writeFileSync(join(wt, 'b.txt'), 'both\n')
+  assert.ok((await ws.commit(wt, 'merged')).sha)
+  const pushed = await ws.push(wt, await ws.head(wt), 'yap/chat-one')
+  assert.ok(pushed.ok, pushed.log)
+  calm('updates and a push')
+  // The proof that it was loaded: git itself, asked there without care.
+  spawnSync(['git', 'status'], { cwd: wt })
+  assert.match(readFileSync(ran, 'utf8'), /fsmonitor/)
+
+  // Untouched, the project's submodule is no change; a tree of no project is left alone.
+  const clean = join(home, 'chats', 'app', 'two')
+  await ws.worktree(y.repo, clean, 'yap/chat-two', 'main')
+  writeFileSync(join(clean, 'd.txt'), 'd\n')
+  assert.deepEqual((await ws.changes(clean, 'main')).files.map(f => f.path), ['d.txt'])
+  assert.ok((await ws.commit(clean, 'd')).sha)
+  assert.match(git(clean, 'ls-tree', 'HEAD', 'sub'), /^160000/)
+  const lost = join(home, 'chats', 'app', 'lost')
+  nest(lost)
+  await assert.rejects(ws.changes(lost, 'main'), is409(/can't tell which project/))
+  assert.equal(await ws.where(lost), null)
+
+  // Git LFS uploads though its hook does not run.
+  if (spawnSync(['git', 'lfs', 'version'], {}).exitCode !== 0) return console.log('tree: no git lfs here, its upload is not checked')
+  git(clean, 'lfs', 'install', '--local', '--skip-repo')
+  writeFileSync(join(clean, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n')
+  writeFileSync(join(clean, 'x.bin'), 'big')
+  assert.ok((await ws.commit(clean, 'big')).sha)
+  const big = await ws.push(clean, await ws.head(clean), 'yap/chat-two')
+  assert.ok(big.ok, big.log)
+  const oid = git(clean, 'show', 'HEAD:x.bin').match(/sha256:(\w+)/)![1]
+  const origin = git(y.repo, 'remote', 'get-url', 'origin').replace(/^file:\/\/\//, '')
+  assert.ok([join(origin, 'lfs'), join(origin, '.git', 'lfs')].some(d => existsSync(join(d, 'objects', oid.slice(0, 2), oid.slice(2, 4), oid))), 'the file itself is there')
+}
+
 // ---- A folder somebody else wrote gets nothing run by being worked in
 
 const evil = (name: string) => {
@@ -552,7 +685,7 @@ async function folder() {
   assert.equal(run([process.execPath, see]).trim(), 'undefined undefined undefined mine', 'a typed yap takes nothing from .env')
 }
 
-const parts = { planted, folder, app, pick, setup, queue, update }
+const parts = { twice, tree, planted, folder, app, pick, setup, queue, update }
 const only = Bun.argv.slice(2)
 try {
   // Side by side: each has a repo and processes of its own.

@@ -68,6 +68,8 @@ export interface Message {
   at: number
   re?: string
   ok?: boolean
+  /** spawn: a person stopped it, so `ok` is false and it did not fail. */
+  stopped?: true
 }
 
 export interface Spawn {
@@ -81,12 +83,14 @@ export interface Spawn {
   /** Set once it ended. */
   done?: number
   ok?: boolean
+  /** spawn: a person stopped it, so `ok` is false and it did not fail. */
+  stopped?: true
   /** Its final message. */
   result?: string
   /** How many lines its log has had; one a tool call. */
   steps: number
   /** With `spawns(id)`: what it did as it went, one line a tool call (`Edit src/a.ts`), after `since`. Claude Code only. */
-  log?: { n: number; at: number; line: string }[]
+  log?: { n: number; at: number; line: string; you?: true }[]
 }
 
 /** One line of a chat. `n` counts up per thread. */

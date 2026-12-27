@@ -244,6 +244,16 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
 // Paired, asked, answered: big messages in pieces both ways, refusals with their status, and nothing readable in between.
 {
   const r = rig({ answer: async (verb, b) => (verb === 'notes' ? Promise.reject(Object.assign(new Error('no project nope'), { status: 409 })) : verb === 'hello' ? { big: 'ü'.repeat(400_000) } : { got: b.text?.length }) })
+  // A code the person cancelled is dead, one that waits for their yes too.
+  {
+    const dead = await r.offer()
+    r.links.withdraw()
+    await assert.rejects(Yap.pair('https://relay.test', dead.code, 'Somebody else'))
+    assert.deepEqual(r.links.list(), [])
+    const late = assert.rejects(r.offer(), /cancelled/)
+    r.links.withdraw()
+    await late
+  }
   const offer = await r.offer()
   assert.match(offer.code, /^[0-9a-f]{16}\.[0-9a-f]{8}\.[\w-]{43}$/)
   assert.equal(offer.link, `https://rinai.test/agents#pair=${offer.code}`, 'the page is the one the computer knows, never the relay’s')
@@ -590,6 +600,8 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   yap.close()
   r.relay.version = 1
   await assert.rejects(r.links.offer(), /not a relay this yap can use/)
+  for (const ask of [async () => { throw new Error('Unable to connect. Is the computer able to access the url?') }, async () => new Response('<html>', { status: 502 })])
+    await assert.rejects(new Links({ file: { load: () => null, save() {} }, store: {} as any, answer: async () => ({}), vouch: async () => {}, name: 'x', ask: ask as any }).offer(), /^Error: Can't reach Rinai\. Check this computer's internet and try again\.$/)
 
   // Downward too: a page takes nothing that the computer did not say to it just then.
   r.relay.version = 2

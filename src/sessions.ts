@@ -91,6 +91,8 @@ export interface Message {
   at: number
   /** spawn: whether it finished or failed. */
   ok?: boolean
+  /** spawn: a person stopped it, so it did neither. */
+  stopped?: true
 }
 
 export type Kind = 'say' | 'question' | 'blocker' | 'note' | 'spawn' | 'conflict' | 'goal'
@@ -183,9 +185,14 @@ interface Spawn {
   agent?: Agent
   done?: number
   ok?: boolean
+  /** A person stopped it. `ok` is false then, and it did not fail. */
+  stopped?: true
   result?: string
-  /** What it did as it went, one line a tool call (`Edit src/a.ts`), the newest `LOG`; `n` counts from 1. Claude Code only. */
-  log?: { n: number; at: number; line: string }[]
+  /**
+   * What it did as it went, one line a tool call (`Edit src/a.ts`, Claude Code only), and what the person said to it
+   * meanwhile (`you`), whole. The newest `LOG`; `n` counts from 1.
+   */
+  log?: { n: number; at: number; line: string; you?: true }[]
 }
 
 /** Lines of a spawn's log kept. */
@@ -347,7 +354,7 @@ export class Sessions {
     for (const row of store.spawns()) {
       const sp: Spawn = JSON.parse(row)
       this.spawned.set(sp.id, sp)
-      if (!sp.done) this.keep(Object.assign(sp, { done: now(), ok: false, result: 'yap restarted while it ran; whatever it did is in the working tree' }))
+      if (!sp.done) this.keep(Object.assign(sp, { done: now(), ok: false, result: 'yap restarted while it worked, which ended it. What it had changed is still in its folder.' }))
     }
   }
 
@@ -772,11 +779,20 @@ export class Sessions {
       kind === 'say'
         ? `From ${from}${re ? `, answering ${re.slice(0, 8)}` : ''}: ${text}`
         : `${kind === 'blocker' ? 'Blocker' : 'Question'} ${short} from ${from}: ${text} (answer with \`yap say --re ${short} <text>\`)`
-    for (const o of them) this.post(o, { id, kind, origin: origin(s, m.user), from, sender: s?.id ?? '', text, ...(re ? { re } : {}) }, line)
+    for (const o of them) {
+      this.post(o, { id, kind, origin: origin(s, m.user), from, sender: s?.id ?? '', text, ...(re ? { re } : {}) }, line)
+      const sp = this.spawned.get(o.id)
+      if (sp && !sp.done && !s && (m.user || via)) this.log(sp, text, true)
+    }
     if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: them.map(o => o.id), kind, text })
     this.save(s, ...them)
     const woke = await Promise.all(them.map(o => this.panes.wake(o, WAKE + from)))
     return { id, to: them.map(o => `@${this.tag(o)}`), woke: them.filter((_, i) => woke[i]).map(o => `@${this.tag(o)}`) }
+  }
+
+  private log(sp: Spawn, line: string, you = false) {
+    sp.log = [...(sp.log ?? []), { n: (sp.log?.at(-1)?.n ?? 0) + 1, at: this.now(), line, ...(you ? { you } : {}) }].slice(-LOG)
+    this.keep(sp)
   }
 
   /**
@@ -804,8 +820,7 @@ export class Sessions {
     const prompt = `${task}\n\nyap started you in the background for ${this.label(s, m.user)}. Nobody is watching this session: make the calls yourself and say what you decided. If one is truly the user's to make, ask it with \`yap say --question '@user' <text>\` and carry on with the rest; an answer reaches you while you still run. End with what you did and anything left; that final message goes to ${who}. Other sessions may be working in this repository: their messages reach you, and yap warns you before you step on their work.`
     const onActivity = (line: string) => {
       if (!line || sp.done) return
-      sp.log = [...(sp.log ?? []), { n: (sp.log?.at(-1)?.n ?? 0) + 1, at: this.now(), line }].slice(-LOG)
-      this.keep(sp)
+      this.log(sp, line)
       this.emit({ type: 'activity', repo: checkout(s?.repo ?? norm(m.cwd)), spawn: id.slice(0, 8), line })
     }
     const stop = new AbortController()
@@ -817,18 +832,20 @@ export class Sessions {
     return { id: id.slice(0, 8) }
   }
 
-  /** End a background session at the person's word; `finished` hears of it as its process goes. */
-  stopSpawn(id: string) {
+  /** End a background session at the person's word, `why` being its last one; `finished` hears of it as its process goes. */
+  stopSpawn(id: string, why = 'Stopped from the yap window.') {
     const sp = [...this.spawned.values()].find(sp => sp.id.startsWith(id))
     const stop = sp && this.stops.get(sp.id)
     if (!stop) throw new Error(`no background session ${id} is running`)
-    stop.abort()
+    stop.abort(why)
   }
 
   private async finished(sp: Spawn, ok: boolean, text: string) {
-    if (this.stops.get(sp.id)?.signal.aborted) [ok, text] = [false, 'Stopped from the yap window.']
+    const end = this.stops.get(sp.id)?.signal
+    const stopped = end?.aborted ? { stopped: true as const } : {}
+    if (end?.aborted) [ok, text] = [false, String(end.reason)]
     this.stops.delete(sp.id)
-    Object.assign(sp, { done: this.now(), ok, result: text.trim(), name: sp.name || this.all.get(sp.id)?.name || '' })
+    Object.assign(sp, { done: this.now(), ok, ...stopped, result: text.trim(), name: sp.name || this.all.get(sp.id)?.name || '' })
     this.keep(sp)
     // Its process is gone: a session whose end hook didn't come (or never had one) goes with it.
     this.forget(sp.id)
@@ -837,10 +854,10 @@ export class Sessions {
     // Named by the id `spawn` returned, so the asker can match it to what it started; the name it took, beside it.
     const id = sp.id.slice(0, 8)
     const from = `session @${id}`
-    const msg = { kind: 'spawn' as const, origin: 'session' as const, from, sender: sp.id, text: said, ok }
+    const msg = { kind: 'spawn' as const, origin: 'session' as const, from, sender: sp.id, text: said, ok, ...stopped }
     // Started by the user (or a session since gone): its end waits in the user's inbox.
     if (!s) return void this.tell((await this.root(sp.cwd)).repo, msg)
-    this.post(s, msg, `Session @${id}${sp.name ? ` (@${sp.name})` : ''}, which you started, ${ok ? 'finished' : 'failed'}: ${said}`)
+    this.post(s, msg, `Session @${id}${sp.name ? ` (@${sp.name})` : ''}, which you started, ${end?.aborted ? 'was stopped by the user' : ok ? 'finished' : 'failed'}: ${said}`)
     this.save(s)
     await this.panes.wake(s, `${WAKE}${from}`)
   }

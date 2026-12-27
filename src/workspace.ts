@@ -1,7 +1,7 @@
-import { copyFileSync, existsSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { copyFileSync, existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 /** The path as the file system spells it: long names, real case. */
 const real = (p: string) => {
   try {
@@ -13,16 +13,29 @@ const real = (p: string) => {
 import { type Gh, spawnGh } from './board'
 import { childEnv } from './env'
 import type { Change, Ran, Workspace } from './ports'
+import { norm } from './sessions'
 import { spawn, spawnSync } from './start'
 
 // windowsHide: the daemon has no console, so without it every child would open a visible one.
-async function sh(cmd: string[], cwd: string, env?: Record<string, string>, signal?: AbortSignal): Promise<Ran & { code: number; out: string }> {
-  const p = spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: 'ignore', windowsHide: true, signal, ...(env ? { env: { ...process.env, ...env } } : {}) })
+async function sh(cmd: string[], cwd: string, { env, signal, input }: Io = {}): Promise<Ran & { code: number; out: string }> {
+  const p = spawn(cmd, { cwd, stdout: 'pipe', stderr: 'pipe', stdin: input === undefined ? 'ignore' : new Blob([input]), windowsHide: true, signal, ...(env ? { env: { ...process.env, ...env } } : {}) })
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited])
   return { ok: code === 0, log: (out + err).trim(), code, out }
 }
 
-const git = (cwd: string, ...args: string[]) => sh(['git', ...args], cwd)
+interface Io {
+  env?: Record<string, string>
+  signal?: AbortSignal
+  input?: string
+}
+
+/** The git dir every worktree of the repo at `repo` shares, read from its files. */
+function commonOf(repo: string) {
+  const at = join(repo, '.git')
+  if (statSync(at).isDirectory()) return at
+  const own = resolve(repo, readFileSync(at, 'utf8').replace(/^gitdir: /, '').trim())
+  return existsSync(join(own, 'commondir')) ? resolve(own, readFileSync(join(own, 'commondir'), 'utf8').trim()) : own
+}
 
 const GATE_TIMEOUT = 15 * 60_000
 const PUSH_TIMEOUT = 5 * 60_000
@@ -61,17 +74,84 @@ function changesOf(listed: string, patch: string): Change[] {
 }
 
 export class LocalWorkspace implements Workspace {
-  constructor(private gh: Gh = spawnGh) {}
+  /** `own`: where yap keeps the worktrees it makes, and the paths of its projects. */
+  constructor(private gh: Gh = spawnGh, private own?: { trees: string[]; repos: () => string[] }) {}
+
+  /**
+   * For a folder in a worktree yap made: which repository it belongs to, found from the project's side. An agent in a
+   * sandbox may write there, the `.git` in it too, and another repository's config can name programs for git to run.
+   * Told this, git never reads that file. Null for any other folder.
+   */
+  private pin(cwd: string): { GIT_DIR: string; GIT_WORK_TREE: string } | null {
+    const at = norm(real(cwd))
+    if (!this.own?.trees.some(t => at.startsWith(`${norm(real(t))}/`))) return null
+    for (const repo of this.own.repos()) {
+      try {
+        const all = join(commonOf(repo), 'worktrees')
+        for (const id of readdirSync(all)) {
+          const back = join(all, id, 'gitdir')
+          if (!existsSync(back)) continue
+          const top = real(dirname(resolve(join(all, id), readFileSync(back, 'utf8').trim())))
+          if (at === norm(top) || at.startsWith(`${norm(top)}/`)) return { GIT_DIR: join(all, id), GIT_WORK_TREE: top }
+        }
+      } catch {} // a project whose folder is gone, or that never had a worktree
+    }
+    throw Object.assign(new Error("yap can't tell which project this copy belongs to, so it left it alone"), { status: 409 })
+  }
+
+  /** Every git yap runs. In a worktree of yap's own no hook runs, as those too can lie in the tree, unless `hooks`. */
+  private async run(cwd: string, args: string[], o: Io & { hooks?: boolean } = {}) {
+    const pin = this.pin(cwd)
+    return sh(['git', ...(pin && !o.hooks ? NO_HOOKS : []), ...args], cwd, pin ? { ...o, env: { ...o.env, ...pin } } : o)
+  }
+
+  private git = (cwd: string, ...args: string[]) => this.run(cwd, args)
+
+  /**
+   * `git add -A`. In a worktree of yap's own it asks no repository lying in the tree how it is: git would run in there,
+   * by a config the agent may have written. So the index forgets those first, and gets back the ones `add` didn't see.
+   */
+  private async add(top: string, env?: Record<string, string>) {
+    if (!this.pin(top)) return this.run(top, ['add', '-A'], { env })
+    const listed = async () =>
+      (await this.run(top, ['ls-files', '-s', '-z'], { env })).out.split('\0').filter(Boolean).map(l => {
+        const [mode, sha, stage] = l.split(/[ \t]/, 3)
+        return { mode, sha, stage, path: l.slice(l.indexOf('\t') + 1) }
+      })
+    const put = (lines: string[]) => this.run(top, ['update-index', '-z', '--index-info'], { env, input: lines.map(l => `${l}\0`).join('') })
+    const inner = (await listed()).filter(r => r.mode === '160000' && r.stage !== '1')
+    if (inner.length) await put(inner.map(r => `0 ${r.sha.replace(/./g, '0')}\t${r.path}`))
+    const r = await this.run(top, ['add', '-A'], { env })
+    if (inner.length) {
+      const seen = new Set((await listed()).map(r => r.path))
+      const lost = inner.filter(r => !seen.has(r.path) && existsSync(join(top, r.path)))
+      if (lost.length) await put(lost.map(r => `160000 ${r.sha} 0\t${r.path}`))
+    }
+    return r
+  }
+
+  at(path: string) {
+    try {
+      return statSync(path).isDirectory() ? ('folder' as const) : ('file' as const)
+    } catch {
+      return 'nothing' as const
+    }
+  }
+
+  async begun(repo: string) {
+    return (await this.git(repo, 'rev-parse', '--quiet', '--verify', 'HEAD^{commit}')).ok
+  }
 
   async root(dir: string) {
     if (!existsSync(dir)) return null
-    const r = await git(dir, 'rev-parse', '--show-toplevel')
-    return r.ok ? resolve(r.log) : null
+    const r = await this.git(dir, 'rev-parse', '--show-toplevel').catch(() => null)
+    return r?.ok ? resolve(r.log) : null
   }
 
   async where(dir: string) {
     if (!existsSync(dir)) return null
-    const r = await git(dir, 'rev-parse', '--show-toplevel', '--git-common-dir')
+    const r = await this.git(dir, 'rev-parse', '--show-toplevel', '--git-common-dir').catch(() => null)
+    if (!r) return null
     const [top, common] = r.log.split(/\r?\n/)
     // Through realpath: Windows can hand out one folder as C:\Users\RUNNER~1\... and C:\Users\runneradmin\..., and git
     // answers the main worktree's common dir relative to `dir` but another worktree's absolute.
@@ -79,12 +159,11 @@ export class LocalWorkspace implements Workspace {
   }
 
   async changed(top: string) {
-    // Not through sh(): its trim would eat the leading space of the first entry's status.
-    const p = spawn(['git', 'status', '--porcelain', '-z', '--untracked-files=all'], { cwd: top, stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', windowsHide: true })
-    const text = await new Response(p.stdout).text()
-    if ((await p.exited) !== 0) return []
+    const r = await this.git(top, 'status', '--porcelain', '-z', '--untracked-files=all', '--ignore-submodules=dirty').catch(() => null)
+    if (!r?.ok) return []
     const out: { path: string; mtime: number }[] = []
-    const parts = text.split('\u0000')
+    // Not the log: its trim eats the leading space of the first entry's status.
+    const parts = r.out.split('\u0000')
     for (let i = 0; i < parts.length; i++) {
       const e = parts[i]
       if (e.length < 4) continue
@@ -101,13 +180,13 @@ export class LocalWorkspace implements Workspace {
   /** The working tree as a git tree, untracked files included: `log` is its id, or why there is none. */
   private async tree(top: string): Promise<Ran> {
     // A copy of the real index keeps its stat cache, so `add -A` rehashes only what changed; the real one is untouched.
-    const index = resolve(top, (await git(top, 'rev-parse', '--git-path', 'index')).log)
+    const index = resolve(top, (await this.git(top, 'rev-parse', '--git-path', 'index')).log)
     const tmp = join(tmpdir(), `yap-index-${randomUUID()}`)
     try {
       if (existsSync(index)) copyFileSync(index, tmp)
       const env = { GIT_INDEX_FILE: tmp }
-      const add = await sh(['git', 'add', '-A'], top, env)
-      return add.ok ? await sh(['git', 'write-tree'], top, env) : add
+      const add = await this.add(top, env)
+      return add.ok ? await this.run(top, ['write-tree'], { env }) : add
     } finally {
       rmSync(tmp, { force: true })
     }
@@ -117,14 +196,14 @@ export class LocalWorkspace implements Workspace {
     const tree = await this.tree(top)
     if (!tree.ok) return null
     // ponytail: each snapshot leaves an unreachable commit for git gc to collect.
-    const c = await git(top, '-c', 'user.name=yap', '-c', 'user.email=yap@localhost', 'commit-tree', tree.log, '-p', 'HEAD', '-m', 'yap snapshot')
+    const c = await this.git(top, '-c', 'user.name=yap', '-c', 'user.email=yap@localhost', 'commit-tree', tree.log, '-p', 'HEAD', '-m', 'yap snapshot')
     return c.ok ? c.log : null
   }
 
   async changes(dir: string, base: string) {
-    if (!existsSync(dir)) throw new Error('the worktree is gone from this machine')
+    if (!existsSync(dir)) throw new Error("the agent's copy of the project is gone from this computer")
     const must = async (...args: string[]) => {
-      const r = await git(dir, ...args)
+      const r = await this.git(dir, ...args)
       if (!r.ok) throw new Error(`git ${args.find(a => !a.startsWith('-'))}: ${r.log}`)
       return r.out
     }
@@ -147,65 +226,74 @@ export class LocalWorkspace implements Workspace {
   /** Where the branch at `head` left `base`: the later of here and origin, since an update merges whichever is ahead. */
   private async fork(dir: string, base: string, head: string) {
     const at = async (ref: string) => {
-      const r = await git(dir, 'merge-base', ref, head)
+      const r = await this.git(dir, 'merge-base', ref, head)
       return r.ok ? r.log : null
     }
     const [here, there] = await Promise.all([at(`refs/heads/${base}`), at(`refs/remotes/origin/${base}`)])
     if (!here && !there) throw new Error(`git merge-base: the branch shares nothing with ${base}`)
     if (!here || !there || here === there) return (here ?? there)!
-    return (await git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
+    return (await this.git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
   }
 
   async tip(dir: string, base: string, fetch = false) {
-    if (!existsSync(dir)) throw new Error('the worktree is gone from this machine')
-    if (fetch && (await git(dir, 'remote', 'get-url', 'origin')).ok) {
-      const r = await sh(['git', 'fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], dir, ASK_NOBODY, AbortSignal.timeout(FETCH_TIMEOUT))
+    if (!existsSync(dir)) throw new Error("the agent's copy of the project is gone from this computer")
+    if (fetch && (await this.git(dir, 'remote', 'get-url', 'origin')).ok) {
+      const r = await this.run(dir, ['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${base}:refs/remotes/origin/${base}`], { env: ASK_NOBODY, signal: AbortSignal.timeout(FETCH_TIMEOUT) })
       // A base that was never pushed is only here.
       if (!r.ok && !/couldn't find remote ref/i.test(r.log)) throw new Error(`git fetch: ${bare(r.log) || 'no answer'}`)
     }
-    const refs = new Map((await git(dir, 'for-each-ref', '--format=%(refname) %(objectname)', `refs/heads/${base}`, `refs/remotes/origin/${base}`)).log.split(/\r?\n/).map(l => l.split(' ') as [string, string]))
+    const refs = new Map((await this.git(dir, 'for-each-ref', '--format=%(refname) %(objectname)', `refs/heads/${base}`, `refs/remotes/origin/${base}`)).log.split(/\r?\n/).map(l => l.split(' ') as [string, string]))
     const here = refs.get(`refs/heads/${base}`)
     const there = refs.get(`refs/remotes/origin/${base}`)
     if (!here && !there) throw new Error(`there is no branch ${base}`)
     if (!here || !there || here === there) return (here ?? there)!
     // Commits here that were never pushed count, unless the two went separate ways: a pull request lands on origin's.
-    return (await git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
+    return (await this.git(dir, 'merge-base', '--is-ancestor', there, here)).ok ? here : there
   }
 
   async behind(dir: string, tip: string) {
-    const r = await git(dir, 'rev-list', '--count', `HEAD..${tip}`)
+    const r = await this.git(dir, 'rev-list', '--count', `HEAD..${tip}`)
     return r.ok ? Number(r.log) || 0 : 0
   }
 
   async update(dir: string, base: string, leave = false) {
     const tip = await this.tip(dir, base, true)
-    if ((await git(dir, 'merge-base', '--is-ancestor', tip, 'HEAD')).ok) return { state: 'current' as const, files: [] }
+    if ((await this.git(dir, 'merge-base', '--is-ancestor', tip, 'HEAD')).ok) return { state: 'current' as const, files: [] }
     // Asked first without touching a file, where git can: an app running in the worktree doesn't see a merge come and go.
     const ahead = leave ? null : await this.conflicts(dir, 'HEAD', tip)
     if (ahead?.length) return { state: 'conflicts' as const, files: ahead }
-    const merge = await git(dir, ...NO_HOOKS, 'merge', '--no-edit', '-m', `Merge ${base}`, tip)
+    const merge = await this.git(dir, ...NO_HOOKS, 'merge', '--no-edit', '-m', `Merge ${base}`, tip)
     if (merge.ok) return { state: 'updated' as const, files: [] }
-    const files = (await git(dir, 'diff', '--name-only', '--diff-filter=U', '-z')).out.split('\0').filter(Boolean)
-    if (!files.length || !leave) await git(dir, 'merge', '--abort')
+    // The index alone knows, and a diff would look into the tree.
+    const files = [...new Set((await this.git(dir, 'ls-files', '-u', '-z')).out.split('\0').filter(Boolean).map(l => l.slice(l.indexOf('\t') + 1)))]
+    if (!files.length || !leave) await this.git(dir, 'merge', '--abort')
     if (!files.length) throw new Error(`git merge: ${merge.log}`)
     return { state: 'conflicts' as const, files }
   }
 
   async commit(dir: string, message: string): Promise<Ran & { sha?: string; left?: string[] }> {
-    const add = await git(dir, 'add', '-A')
+    const add = await this.add(dir)
     if (!add.ok) return add
-    const merging = (await git(dir, 'rev-parse', '--quiet', '--verify', 'MERGE_HEAD')).ok
+    const merging = (await this.git(dir, 'rev-parse', '--quiet', '--verify', 'MERGE_HEAD')).ok
     if (merging) {
-      const marks = (await git(dir, 'diff', '--cached', '--check')).out.split(/\r?\n/).filter(l => l.includes('leftover conflict marker'))
+      const marks = (await this.git(dir, 'diff', '--cached', '--check')).out.split(/\r?\n/).filter(l => l.includes('leftover conflict marker'))
       const left = [...new Set(marks.map(l => l.replace(/:\d+: .*/, '')))]
       if (left.length) return { ok: false, log: `conflicts are left in ${left.join(', ')}`, left }
-    } else if ((await git(dir, 'diff', '--cached', '--quiet')).ok) return { ok: true, log: '' }
-    const r = await git(dir, ...NO_HOOKS, 'commit', '-m', message)
+    } else if ((await this.git(dir, 'diff', '--cached', '--quiet')).ok) return { ok: true, log: '' }
+    const r = await this.git(dir, ...NO_HOOKS, 'commit', '-m', message)
     return r.ok ? { ok: true, log: '', sha: await this.head(dir) } : { ok: false, log: `git commit: ${r.log}` }
   }
 
   async push(dir: string, sha: string, branch: string) {
-    const push = sh(['git', 'push', 'origin', `${sha}:refs/heads/${branch}`], dir, ASK_NOBODY, AbortSignal.timeout(PUSH_TIMEOUT))
+    const o = { env: ASK_NOBODY, signal: AbortSignal.timeout(PUSH_TIMEOUT) }
+    const push = (async () => {
+      // Git LFS uploads from a hook, and no hook of the tree may run: where the repo uses it, it is asked by name.
+      if ((await this.run(dir, ['grep', '-q', 'filter=lfs', sha, '--', ':(glob)**/.gitattributes'], o)).ok) {
+        const big = await this.run(dir, [...NO_HOOKS, 'lfs', 'push', 'origin', sha], o)
+        if (!big.ok) return { ok: false, log: `the large files (Git LFS) did not go: ${big.log}` }
+      }
+      return this.run(dir, [...NO_HOOKS, 'push', 'origin', `${sha}:refs/heads/${branch}`], o)
+    })()
     // A helper git leaves behind can hold the output open past the kill, so the wait ends on its own clock.
     let timer: Timer | undefined
     const late = new Promise<Ran>(r => (timer = setTimeout(() => r({ ok: false, log: 'it took more than five minutes' }), PUSH_TIMEOUT)))
@@ -231,7 +319,7 @@ export class LocalWorkspace implements Workspace {
   }
 
   async conflicts(dir: string, a: string, b: string) {
-    const r = await git(dir, 'merge-tree', '--write-tree', '--name-only', '--no-messages', a, b)
+    const r = await this.git(dir, 'merge-tree', '--write-tree', '--name-only', '--no-messages', a, b)
     // 0 merges cleanly, 1 conflicts with the file names after the tree id; anything else (git before 2.38) is unknown.
     if (r.code === 0) return []
     return r.code === 1 ? [...new Set(r.out.split(/\r?\n/).slice(1).filter(Boolean))] : null
@@ -239,13 +327,13 @@ export class LocalWorkspace implements Workspace {
 
   async init(dir: string) {
     for (const args of [['init', '-b', 'main'], ['add', '-A'], ['commit', '--allow-empty', '-m', 'yap: first commit']]) {
-      const r = await git(dir, ...args)
+      const r = await this.git(dir, ...args)
       if (!r.ok) throw new Error(`git ${args[0]}: ${r.log}`)
     }
   }
 
   async slug(repo: string) {
-    const r = await git(repo, 'remote', 'get-url', 'origin')
+    const r = await this.git(repo, 'remote', 'get-url', 'origin')
     return (r.ok && r.log.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/)?.[1]) || null
   }
 
@@ -264,69 +352,70 @@ export class LocalWorkspace implements Workspace {
 
   async branch(repo: string) {
     if (!existsSync(repo)) return null
-    const r = await git(repo, 'symbolic-ref', '--short', 'HEAD')
+    const r = await this.git(repo, 'symbolic-ref', '--short', 'HEAD')
     return r.ok ? r.log : null
   }
 
   async worktree(repo: string, dir: string, branch: string, base: string) {
     if (existsSync(dir)) return
-    await git(repo, 'worktree', 'prune')
-    const exists = (await git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).ok
+    await this.git(repo, 'worktree', 'prune')
+    const exists = (await this.git(repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}`)).ok
     const r = exists
-      ? await git(repo, 'worktree', 'add', dir, branch)
-      : await git(repo, 'worktree', 'add', '-b', branch, dir, base)
-    if (!r.ok) throw new Error(`worktree: ${r.log}`)
+      ? await this.git(repo, 'worktree', 'add', dir, branch)
+      : await this.git(repo, 'worktree', 'add', '-b', branch, dir, base)
+    if (!r.ok) throw new Error(r.log)
   }
 
   async mergeBase(dir: string, base: string) {
-    return (await git(dir, 'merge', '--no-edit', base)).ok
+    return (await this.run(dir, ['merge', '--no-edit', base], { hooks: true })).ok
   }
 
   async commitAll(dir: string, message: string) {
-    await git(dir, 'add', '-A')
-    const r = await git(dir, 'commit', '-m', message)
+    await this.git(dir, 'add', '-A')
+    // The crew's agents have no sandbox to get out of, and the project's own hooks count for what they commit.
+    const r = await this.run(dir, ['commit', '-m', message], { hooks: true })
     // "nothing to commit" exits non-zero; a clean tree is what counts.
-    const dirty = (await git(dir, 'status', '--porcelain')).log
+    const dirty = (await this.git(dir, 'status', '--porcelain')).log
     return { ok: !dirty, log: r.log }
   }
 
   async diff(repo: string, base: string, branch: string) {
-    return (await git(repo, 'diff', `${base}...${branch}`)).log
+    return (await this.git(repo, 'diff', `${base}...${branch}`)).log
   }
 
   async head(dir: string) {
-    return (await git(dir, 'rev-parse', 'HEAD')).log
+    return (await this.git(dir, 'rev-parse', 'HEAD')).log
   }
 
   async landed(repo: string, base: string, id: number) {
-    const r = await git(repo, 'log', base, '-n', '1', '--format=%H', `--grep=^Ticket: ${id}$`)
+    const r = await this.git(repo, 'log', base, '-n', '1', '--format=%H', `--grep=^Ticket: ${id}$`)
     return (r.ok && r.log) || null
   }
 
   async discard(dir: string, to?: string) {
-    await git(dir, 'reset', '--hard', ...(to ? [to] : []))
-    await git(dir, 'clean', '-fd')
+    await this.git(dir, 'reset', '--hard', ...(to ? [to] : []))
+    await this.git(dir, 'clean', '-fd')
   }
 
   async squash(repo: string, scratch: string, base: string, branch: string, message: string) {
     if (!existsSync(scratch)) {
-      await git(repo, 'worktree', 'prune')
-      const r = await git(repo, 'worktree', 'add', '--detach', scratch, base)
+      await this.git(repo, 'worktree', 'prune')
+      const r = await this.git(repo, 'worktree', 'add', '--detach', scratch, base)
       if (!r.ok) return r
     } else {
       // clean -fd keeps ignored files, so node_modules survives between gates.
       await this.discard(scratch)
-      const r = await git(scratch, 'checkout', '--detach', base)
+      const r = await this.git(scratch, 'checkout', '--detach', base)
       if (!r.ok) return r
     }
-    const merge = await git(scratch, 'merge', '--squash', branch)
+    const merge = await this.run(scratch, ['merge', '--squash', branch], { hooks: true })
     if (!merge.ok) {
       await this.discard(scratch)
       return { ok: false, log: `merge conflict against ${base}:\n${merge.log}` }
     }
-    const commit = await git(scratch, 'commit', '-m', message)
+    const commit = await this.run(scratch, ['commit', '-m', message], { hooks: true })
     if (!commit.ok) return commit
-    return { ok: true, log: '', sha: (await git(scratch, 'rev-parse', 'HEAD')).log }
+    return { ok: true, log: '', sha: (await this.git(scratch, 'rev-parse', 'HEAD')).log }
   }
 
   /**
@@ -366,16 +455,16 @@ export class LocalWorkspace implements Workspace {
 
   async advance(repo: string, base: string, sha: string) {
     // Wherever base is checked out (the main checkout or another worktree), move it there, so that tree follows.
-    const list = (await git(repo, 'worktree', 'list', '--porcelain')).log.split(/\r?\n\r?\n/)
+    const list = (await this.git(repo, 'worktree', 'list', '--porcelain')).log.split(/\r?\n\r?\n/)
     const at = list.find(w => w.includes(`\nbranch refs/heads/${base}`))?.match(/^worktree (.+)$/m)?.[1]
-    if (at) return git(at, 'merge', '--ff-only', sha)
+    if (at) return this.git(at, 'merge', '--ff-only', sha)
     // base isn't checked out: compare-and-swap the ref against the commit the gate built on.
-    const parent = (await git(repo, 'rev-parse', `${sha}^`)).log
-    return git(repo, 'update-ref', `refs/heads/${base}`, sha, parent)
+    const parent = (await this.git(repo, 'rev-parse', `${sha}^`)).log
+    return this.git(repo, 'update-ref', `refs/heads/${base}`, sha, parent)
   }
 
   async cleanup(repo: string, dir: string, branch?: string) {
-    await git(repo, 'worktree', 'remove', '--force', dir)
-    if (branch) await git(repo, 'branch', '-D', branch)
+    await this.git(repo, 'worktree', 'remove', '--force', dir)
+    if (branch) await this.git(repo, 'branch', '-D', branch)
   }
 }

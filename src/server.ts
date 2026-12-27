@@ -21,8 +21,32 @@ import { LocalWorkspace } from './workspace'
 
 mkdirSync(home, { recursive: true })
 
+// The port first: two yaps can start at once, and the one that comes second must not have touched the other's work.
+// Whoever asks before this one is ready waits for it.
+let open = () => {}
+const opened = new Promise<void>(r => (open = r))
+const server = (() => {
+  try {
+    return Bun.serve({
+      hostname: '127.0.0.1',
+      port,
+      // A request can wait on the desktop dialog for two minutes.
+      idleTimeout: 150,
+      fetch: async req => {
+        if (foreign(req)) return new Response('forbidden', { status: 403 })
+        await opened
+        return new URL(req.url).pathname.startsWith('/api/proof/') ? fetch(req.url) : Response.json({ error: 'yap was only just starting. Try again.' }, { status: 503 })
+      },
+    })
+  } catch (e: any) {
+    if (e?.code !== 'EADDRINUSE') throw e
+    console.error(`another yap, or another program, is on ${url} already: this one ends`)
+    process.exit(1)
+  }
+})()
+
 const store = new SqliteStore(new Database(join(home, 'yap.db'), { create: true }))
-const ws = new LocalWorkspace()
+const ws = new LocalWorkspace(undefined, { trees: [join(home, 'chats'), join(home, 'wt')], repos: () => store.projects().map(p => p.path) })
 
 // Server-sent pings: a client refetches state when one lands.
 const clients = new Set<ReadableStreamDefaultController>()
@@ -132,7 +156,8 @@ const api = (fn: Handler, quiet = false) => async (req: Request & { params: Reco
     if (req.method !== 'GET' && !quiet) changed()
     return Response.json(out)
   } catch (e: any) {
-    return Response.json({ error: String(e?.message ?? e) }, { status: e?.status ?? 400 })
+    // `code`: one of yap's own, for a page that says it in its own words. The system's are in capitals.
+    return Response.json({ error: String(e?.message ?? e), ...(/^[a-z_]+$/.test(e?.code) ? { code: e.code } : {}) }, { status: e?.status ?? 400 })
   }
 }
 
@@ -143,14 +168,10 @@ const EDITABLE = ['draft', 'todo', 'escalated']
 const human = process.env.YAP_YOLO === '1' ? { confirm: async () => true } : new Dialog()
 async function vouch(question: string) {
   if (!(await human.confirm(`${question}\n\nSay yes only if you asked for this just now. An agent on this computer can ask yap for it too, but only you can answer here.`)))
-    throw new Error("There was no yes on your screen, so nothing changed.")
+    throw Object.assign(new Error('There was no yes on your screen, so nothing changed.'), { code: 'declined' })
 }
 
-Bun.serve({
-  hostname: '127.0.0.1',
-  port,
-  // A request can wait on the desktop dialog for two minutes.
-  idleTimeout: 150,
+server.reload({
   routes: {
     '/api/state': api(() => ({
       build,
@@ -266,9 +287,13 @@ Bun.serve({
         return { url: `${url}/app#ticket=${doors.ticket()}${agent}` }
       }, true),
     },
+    // What can be started here, as a browser's `hello` has it, and starting one.
+    '/api/agents/options': { GET: api(async () => ({ agents: await chats.agents() })) },
+    '/api/agents': { POST: api((_, b) => desk.start(b)) },
     '/api/agents/:kind/:id': { GET: api(req => desk.read(req.params.kind, req.params.id, Number(new URL(req.url).searchParams.get('after')) || 0)) },
     '/api/agents/:kind/:id/say': { POST: api((req, b) => desk.say(req.params.kind, req.params.id, String(b.text ?? ''), typeof b.re === 'string' && b.re ? b.re : undefined)) },
     '/api/agents/:kind/:id/stop': { POST: api(req => desk.stop(req.params.kind, req.params.id)) },
+    '/api/agents/:kind/:id/unqueue': { POST: api(req => desk.unqueue(req.params.kind, req.params.id)) },
     '/api/agents/:kind/:id/folder': { POST: api(req => desk.folder(req.params.kind, req.params.id), true) },
     // Links open in the browser this person uses and is signed in to: the window has a profile of its own.
     '/api/app/browse': { POST: api((_, b) => browse(String(b.url ?? '')), true) },
@@ -288,6 +313,10 @@ Bun.serve({
         offered = offer
         // `open`: the link for a command line, good for a minute.
         return { ...offer, open: offer.link && hop(offer.link) }
+      }),
+      DELETE: api(() => {
+        browsers.withdraw()
+        offered = undefined
       }),
     },
     '/api/browsers/:id': { DELETE: api(async req => void (await browsers.remove(req.params.id))) },
@@ -344,11 +373,13 @@ Bun.serve({
     '/api/projects/:id/folder': { POST: api(req => desk.openProject(Number(req.params.id)), true) },
     '/api/projects/forget': {
       POST: api(async (_, b) => {
-        await vouch(`Take ${b.name || b.path} off yap's board, with its goals, tickets and history?`)
-        const gone = await crew.forgetProject(String(b.name ?? ''), String(b.path ?? ''))
-        // Nothing can reach its chats any more, so nothing they run may go on.
-        await chats.halt(store.projects().map(p => p.name))
-        return gone
+        const p = await crew.forgettable(String(b.name ?? ''), String(b.path ?? ''))
+        const n = await desk.working(p)
+        const work = n ? `${n === 1 ? '1 agent is' : `${n} agents are`} working there and will be stopped. ` : ''
+        await vouch(`Remove ${p.name} from yap? ${work}Its goals and their history in yap go too. The folder stays as it is, and so do the branches its agents made.`)
+        await crew.forgetProject(p.name, '')
+        // Nothing can reach its agents any more, so nothing they run may go on.
+        return { ...p, stopped: await desk.halt(p) }
       }),
     },
 
@@ -357,7 +388,7 @@ Bun.serve({
         const patch: Record<string, unknown> = {}
         const p = store.projects().find(p => p.id === Number(req.params.id))
         if (typeof b.gate === 'string' && p && b.gate.trim() !== p.gate) {
-          await vouch(b.gate.trim() ? `Change ${p.name}'s gate to: ${b.gate.trim()}` : `Turn off ${p.name}'s gate? Merged work would no longer be run before the base moves.`)
+          await vouch(b.gate.trim() ? `Change the check for ${p.name}? yap runs it on finished work before that is added to ${p.base}:\n\n${b.gate.trim()}` : `Turn off the check for ${p.name}? Finished work would be added to ${p.base} without it.`)
           patch.gate = b.gate.trim()
         }
         for (const k of ['setup', 'dev']) if (typeof b[k] === 'string') patch[k] = b[k].trim()
@@ -411,12 +442,13 @@ Bun.serve({
         const action = req.params.action
         if (!['start', 'retry', 'approve', 'restart', 'drop'].includes(action)) throw new Error('unknown action')
         const t = store.tickets().find(t => t.id === Number(req.params.id))
-        if (action === 'approve' && t) await vouch(`Send t${t.id} "${t.title}" to the gate without the reviewer's approval?`)
+        if (action === 'approve' && t) await vouch(`Accept "${t.title}" (t${t.id}) though the reviewer did not?`)
         return crew.act(Number(req.params.id), action as 'start', String(b.note ?? ''))
       }),
     },
   },
   fetch: () => new Response('not found', { status: 404 }),
 })
+open()
 
 console.log(`yap daemon on ${url}, state in ${home}`)

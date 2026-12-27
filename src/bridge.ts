@@ -20,13 +20,17 @@ export async function pair(relay: string, had: Pairing | null, ask: (url: string
     const r = await ask(`${relay}/code`, { method: 'POST', headers: { authorization: `Bearer ${had.secret}`, 'content-type': 'application/json' }, body: JSON.stringify({ device: had.device }) })
     if (r.ok) return whole({ relay, device: had.device, secret: had.secret, code: ((await r.json()) as { code: string }).code })
     // Anything but "I don't know you" is trouble: a new machine now would drop every browser there is.
-    if (r.status !== 401 && r.status !== 404) throw new Error(`the relay said ${r.status}`)
+    if (r.status !== 401 && r.status !== 404) throw new Error(`${named(relay)} gave no code (${r.status}). Try again in a moment.`)
   }
   const r = await ask(`${relay}/pair`, { method: 'POST' })
-  if (!r.ok) throw new Error(`the relay said ${r.status}`)
+  if (!r.ok) throw new Error(`${named(relay)} gave no code (${r.status}). Try again in a moment.`)
   const { device, secret, code } = (await r.json()) as { device: string; secret: string; code: string }
   return whole({ relay, device, secret, code })
 }
+
+/** A relay as a person knows it. */
+const named = (relay: string) => (relay === RINAI ? 'Rinai' : new URL(relay).host)
+const away = (relay: string) => new Error(`Can't reach ${named(relay)}. Check this computer's internet and try again.`)
 
 /** The link's secret goes behind what the relay sent: a relay that sent more than its two parts could put one it knows in its place. */
 function whole(p: Pairing & { code: string }) {
@@ -331,6 +335,8 @@ export class Links {
   private bridge: Bridge | null = null
   private paired: Paired | null = null
   private offered: { secret: Uint8Array<ArrayBuffer>; until: number } | null = null
+  /** Counts the offers taken back, so one still being made knows it was. */
+  private taken = 0
   private sockets = new Map<string, Socket>()
   /** Calls still running, so one asked again waits for the first. */
   private running = new Map<string, Promise<Answered>>()
@@ -427,7 +433,10 @@ export class Links {
     relay = (relay || this.paired?.relay || RINAI).replace(/\/$/, '')
     if (!/^https?:\/\/[^\s"#]+$/.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
     if (page && !/^https?:\/\/[^\s"#]+$/.test(page)) throw new Error('a page is a URL, like https://example.com/agents')
-    const about = (await (await this.ask(`${relay}/`)).json().catch(() => null)) as { protocol?: string; version?: number } | null
+    const taken = this.taken
+    const there = await this.ask(`${relay}/`).catch(() => null)
+    if (!there || there.status >= 500) throw away(relay)
+    const about = (await there.json().catch(() => null)) as { protocol?: string; version?: number } | null
     if (about?.protocol !== 'yap' || !(about.version! >= 2)) throw new Error(`${relay} is not a relay this yap can use: it needs the one in relay/ from this version or later`)
     if (this.asking) throw oops(409, 'yap is asking about a browser on your screen already: answer that first')
     this.asking = true
@@ -436,7 +445,12 @@ export class Links {
     } finally {
       this.asking = false
     }
+    const cancelled = () => {
+      if (this.taken !== taken) throw oops(409, 'You cancelled this code.')
+    }
+    cancelled()
     const { code, ...pairing } = await pair(relay, this.paired, this.ask)
+    cancelled()
     const had = this.paired
     // The same computer at the same relay keeps its browsers. Anywhere else none of them could reach it.
     const stays = had?.relay === relay && had.device === pairing.device
@@ -453,6 +467,12 @@ export class Links {
     const whole = `${pairing.device}.${code}.${b64(secret)}`
     const opens = this.paired.page ?? PAGES[relay]
     return { link: opens ? `${opens}#pair=${whole}` : null, code: whole, until: this.offered.until }
+  }
+
+  /** The code that is out, or about to be, lets nobody in any more. */
+  withdraw() {
+    this.taken++
+    this.offered = null
   }
 
   private question(relay: string, page?: string) {

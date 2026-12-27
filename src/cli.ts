@@ -8,7 +8,7 @@ import { SETTINGS, type Settings, build, dir, home, port, setSettings, settings,
 import { STALE, ago } from './sessions'
 import { hookLauncher, kept, own, spawn, spawnSync, which } from './start'
 import { login } from './startup'
-import { build as buildTray, busy, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
+import { build as buildTray, busy, chatting, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
 import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
 
@@ -99,7 +99,7 @@ class HttpClient implements Client {
     const data: any = await res.json().catch(() => {
       throw new Error(res.status === 403 ? 'the daemon refused the request: ~/.yap/token is missing or stale' : `something that isn't yap answers on ${url}; set YAP_PORT`)
     })
-    if (!res.ok) throw new Error(data?.error ?? res.statusText)
+    if (!res.ok) throw Object.assign(new Error(data?.error ?? res.statusText), { code: data?.code })
     return data
   }
 
@@ -143,13 +143,17 @@ async function daemon() {
     if (!newer || Object.keys(s.activity).length) return
     if ((await api.get<{ done?: number }[]>('/api/spawns')).some(sp => !sp.done)) return
     await api.send('POST', '/api/stop')
-    await Bun.sleep(300)
+    // The new one takes the port before anything else, so the old one has to have let go of it.
+    for (let i = 0; i < 50 && (await running().catch(() => null)); i++) await Bun.sleep(100)
+    await Bun.sleep(200)
   }
   mkdirSync(home, { recursive: true })
   const log = openSync(join(home, 'daemon.log'), 'a')
   // From home: it lives on after the folder this was typed in, and takes nothing from it.
-  spawn(own('server.ts'), { cwd: home, detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
-  for (let i = 0; i < 50; i++) {
+  const it = spawn(own('server.ts'), { cwd: home, detached: true, stdio: ['ignore', log, log], windowsHide: true })
+  it.unref()
+  // After a crash it has its journal to read first. One that ended may have found another yap on its way up.
+  for (const from = Date.now(); Date.now() - from < (it.exitCode === null ? 25_000 : 10_000); ) {
     if (await running()) return
     await Bun.sleep(100)
   }
@@ -423,6 +427,8 @@ async function mcp() {
   if (!me) await session.leave().catch(() => {})
 }
 
+const ended = (s: { ok?: boolean; stopped?: true }) => (s.stopped ? 'stopped' : s.ok ? 'finished' : 'failed')
+
 const [cmd, ...rest] = process.argv.slice(2)
 /** The usage lines about `c`: those naming it before their description. */
 const helpFor = (c: string) => USAGE.split(/\n(?=yap )/).filter(e => e.split('\n')[0].split(/\s{2,}/)[0].split(' ').slice(1).includes(c))
@@ -460,8 +466,8 @@ try {
   } else if (cmd === 'quit') {
     const s = await running()
     const spawned = s ? (await api.get<{ done?: number }[]>('/api/spawns')).filter(x => !x.done).length : 0
-    const agents = s ? await api.get<{ agents?: { state: string }[] }>('/api/app').then(a => (a.agents ?? []).filter(x => x.state === 'working').length, () => 0) : 0
-    const wait = busy(Math.max(agents, spawned + Object.keys(s?.activity ?? {}).length))
+    const chats = s ? await api.get<{ agents?: { kind: string; state: string }[] }>('/api/app').then(a => chatting(a.agents ?? []), () => 0) : 0
+    const wait = busy(chats + spawned + Object.keys(s?.activity ?? {}).length)
     if (wait && !rest.includes('--yes')) throw new Error(wait)
     // The icon first: it would bring yap back.
     const icon = leave()
@@ -542,9 +548,9 @@ try {
     console.log(rest.join(' ').trim() ? 'the others see it next to your name' : 'cleared')
   } else if (cmd === 'inbox') {
     await daemon()
-    const list: { id: string; kind: string; from: string; text: string; at: number; ok?: boolean; re?: string }[] = await api.send('POST', '/yap/inbox', { cwd: target() })
+    const list: { id: string; kind: string; from: string; text: string; at: number; ok?: boolean; stopped?: true; re?: string }[] = await api.send('POST', '/yap/inbox', { cwd: target() })
     const head = (m: (typeof list)[number]) =>
-      m.kind === 'spawn' ? `${m.from} ${m.ok ? 'finished' : 'failed'}` : m.kind === 'say' ? `${m.from}${m.re ? `, answering ${m.re.slice(0, 8)}` : ''}` : `${m.kind} ${m.id.slice(0, 8)} from ${m.from}`
+      m.kind === 'spawn' ? `${m.from} ${ended(m)}` : m.kind === 'say' ? `${m.from}${m.re ? `, answering ${m.re.slice(0, 8)}` : ''}` : `${m.kind} ${m.id.slice(0, 8)} from ${m.from}`
     const show = (m: (typeof list)[number]) => [`${ago(m.at).padStart(8)}  ${head(m)}`, ...m.text.split(/\r?\n/).map(l => `          ${l}`)].join('\n')
     console.log(list.length ? list.slice(-20).map(show).join('\n') + (list.some(m => m.kind === 'question' || m.kind === 'blocker') ? '\n\nanswer one with `yap say --re <id> <text>`' : '') : 'nothing for you here')
   } else if (cmd === 'claim' || cmd === 'release' || cmd === 'claims') {
@@ -626,15 +632,15 @@ try {
       )
   } else if (cmd === 'spawns' && rest[0]) {
     if (!(await running())) throw new Error('the daemon is not running, so nothing it started is running')
-    type One = { id: string; task: string; done?: number; ok?: boolean; result?: string; log: { n: number; line: string }[] }
+    type One = { id: string; task: string; done?: number; ok?: boolean; stopped?: true; result?: string; log: { n: number; line: string; you?: true }[] }
     let since = 0
     for (let first = true; ; first = false) {
       const [s] = await api.get<One[]>(`/api/spawns?id=${encodeURIComponent(rest[0])}&since=${since}`)
       if (!s) throw new Error(`no spawn ${rest[0]}`)
       if (first) console.log(`${s.id}  ${s.task.slice(0, 100)}`)
-      for (const l of s.log) (console.log(`  ${l.line}`), (since = l.n))
+      for (const l of s.log) (console.log(`  ${l.you ? 'you: ' : ''}${l.line}`), (since = l.n))
       if (s.done) {
-        console.log(`${s.ok ? 'finished' : 'failed'}:`)
+        console.log(`${ended(s)}:`)
         for (const l of (s.result ?? '').split(/\r?\n/)) console.log(`  ${l}`)
         break
       }
@@ -642,10 +648,10 @@ try {
     }
   } else if (cmd === 'spawns') {
     if (!(await running())) throw new Error('the daemon is not running, so nothing it started is running')
-    const list = await api.get<{ id: string; name: string; task: string; started: number; done?: number; ok?: boolean; result?: string }[]>('/api/spawns')
+    const list = await api.get<{ id: string; name: string; task: string; started: number; done?: number; ok?: boolean; stopped?: true; result?: string }[]>('/api/spawns')
     const show = (s: (typeof list)[number]) =>
       [
-        `${s.id}  ${ago(s.started).padStart(8)}  ${s.name ? `@${s.name}  ` : ''}${s.done ? (s.ok ? 'finished' : 'failed') : 'running'}  ${s.task.slice(0, 80)}`,
+        `${s.id}  ${ago(s.started).padStart(8)}  ${s.name ? `@${s.name}  ` : ''}${s.done ? ended(s) : 'running'}  ${s.task.slice(0, 80)}`,
         ...(s.result ? s.result.split(/\r?\n/).map(l => `          ${l}`) : []),
       ].join('\n')
     console.log(list.length ? list.slice(0, 20).map(show).join('\n') : 'nothing spawned yet')
@@ -701,7 +707,7 @@ try {
   } else if (cmd === 'forget') {
     await daemon()
     const p = await api.send('POST', '/api/projects/forget', { name: rest[0] ?? '', path: target() })
-    console.log(`${p.name} is off the board`)
+    console.log(`${p.name} is off the board${p.stopped ? `, and ${p.stopped === 1 ? 'the agent' : `the ${p.stopped} agents`} working there stopped` : ''}`)
   } else if (cmd === 'stop') {
     console.log((await running()) ? (await api.send('POST', '/api/stop'), trayOn() ? 'stopped. The icon by the clock starts it again; `yap quit` ends both' : 'stopped') : 'not running')
   } else throw new Error(`no command ${cmd}; \`yap help\` lists them`)

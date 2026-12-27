@@ -6,7 +6,7 @@ import type { Login } from './startup'
 
 const at = mkdtempSync(join(tmpdir(), 'yap-tray-'))
 process.env.YAP_HOME = at
-const { about, build, busy, loginCommand, renewLogin, trayOn } = await import('./tray')
+const { about, build, busy, chatting, loginCommand, renewLogin, trayOn } = await import('./tray')
 const { outdated } = await import('./startup')
 
 const fake = (now: string | null): Login & { now: string | null } => ({
@@ -46,6 +46,7 @@ try {
   assert.ok(!about('1.0"); evil').includes('"); evil'), 'a version cannot end its own quotes')
   assert.equal(busy(0), null)
   assert.match(busy(1)!, /^1 agent is working/)
+  assert.equal(chatting([{ kind: 'session', state: 'working' }, { kind: 'chat', state: 'working' }, { kind: 'chat', state: 'stopped' }]), 1, 'quitting ends no session in a terminal')
 
   if (process.platform === 'win32') {
     assert.equal(build(), true, 'built the first time')

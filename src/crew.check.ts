@@ -32,6 +32,8 @@ function rig(reviews: boolean[], o: { gateOk?: boolean; plan?: object; hang?: bo
   // What `git status` would list, for shell-edit tracking.
   const dirty: { path: string; mtime: number }[] = []
   const ws: Workspace = {
+    at: () => 'folder',
+    begun: async () => true,
     root: async dir => dir,
     // `/wt` is a second worktree of `/repo`.
     where: async dir => (dir.startsWith('/elsewhere') ? { top: '/elsewhere', common: '/elsewhere/.git' } : { top: dir.startsWith('/wt') ? '/wt' : '/repo', common: '/repo/.git' }),
@@ -128,13 +130,49 @@ async function until<T>(get: () => T | undefined | false) {
   }
   throw new Error('never settled')
 }
+const HERE = process.cwd()
+
+// A path that is no project says why, and nothing is made of the folder yap itself runs in.
+{
+  const root = mkdtempSync(join(tmpdir(), 'yap-paths-'))
+  try {
+    const { store } = rig([])
+    const ws = new LocalWorkspace()
+    const made: string[] = []
+    const init = ws.init.bind(ws)
+    ws.init = async d => (made.push(d), init(d))
+    const crew = new Crew(store, ws, { run: async () => ({ ok: true, text: '' }) }, {} as Tracker, join(root, 'home'), () => {})
+    const at = (n: string) => join(root, n)
+    writeFileSync(at('file'), 'x')
+    mkdirSync(at('plain'))
+    mkdirSync(at('empty'))
+    writeFileSync(join(at('empty'), 'a.txt'), 'a')
+    const git = (cwd: string, ...a: string[]) => Bun.spawnSync(['git', ...a], { cwd, windowsHide: true }).stdout.toString().trim()
+    git(at('empty'), 'init', '-b', 'main')
+    for (const init of [false, true]) {
+      for (const p of ['', '  ', '""', '.', 'shop-api', './x']) await assert.rejects(crew.openProject(p, init), { code: 'no_path' }, `${init} ${p}`)
+      await assert.rejects(crew.openProject(at('nothing'), init), { code: 'no_folder' })
+      await assert.rejects(crew.openProject(at('file'), init), { code: 'not_folder' })
+    }
+    await assert.rejects(crew.openProject(at('plain')), { code: 'no_history' })
+    await assert.rejects(crew.openProject(at('empty')), { code: 'no_history' }, 'git without a commit: every agent there would fail')
+    assert.deepEqual([made, store.projects()], [[], []])
+    for (const [k, v] of [['GIT_AUTHOR_NAME', 't'], ['GIT_AUTHOR_EMAIL', 't@t'], ['GIT_COMMITTER_NAME', 't'], ['GIT_COMMITTER_EMAIL', 't@t']]) process.env[k] ??= v
+    const p = await crew.openProject(at('empty'), true)
+    assert.deepEqual([made.length, git(p.path, 'rev-list', '--count', 'HEAD'), git(p.path, 'ls-files')], [1, '1', 'a.txt'])
+    assert.equal((await crew.openProject(`"${at('empty')}"`)).id, p.id)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+}
+
 const settled = (store: SqliteStore, id: number) => until(() => store.tickets().find(t => t.id === id && (t.status === 'merged' || t.status === 'escalated')))
 
 // Sent back once, then approved: merges on round 2 with the receipt in the commit.
 {
   const { store, crew, merged, prompts } = rig([false, true])
-  const p = await crew.openProject('.')
-  assert.equal((await crew.openProject('.')).id, p.id, 'opening the same repo twice is one project')
+  const p = await crew.openProject(HERE)
+  assert.equal((await crew.openProject(HERE)).id, p.id, 'opening the same repo twice is one project')
   store.patchProject(p.id, { gate: 'bun test' })
   const t = await settled(store, crew.addTicket(p.id, { title: 'cap retries', criteria: ['a', 'b'] }).id)
   assert.equal(t.status, 'merged')
@@ -150,7 +188,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // Never approved: escalates after ROUNDS, nothing merges, and a human override goes straight to the gate.
 {
   const { store, crew, merged } = rig([])
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const id = crew.addTicket(p.id, { title: 'x', criteria: ['a', 'b'] }).id
   const t = await settled(store, id)
   assert.equal(t.status, 'escalated')
@@ -165,7 +203,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // Approved but the gate fails on the merged result: main never moves, the log goes back to the author.
 {
   const { store, crew } = rig([true, true, true, true], { gateOk: false })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   store.patchProject(p.id, { gate: 'bun test' })
   const t = await settled(store, crew.addTicket(p.id, { title: 'x', criteria: ['a', 'b'] }).id)
   assert.equal(t.status, 'escalated')
@@ -177,7 +215,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // A gate that fails on the base by itself goes to a human after one round: no author can fix that.
 {
   const { store, crew, prompts } = rig([true], { gateOk: false, baseBroken: true })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   store.patchProject(p.id, { gate: 'bun test' })
   const t = await settled(store, crew.addTicket(p.id, { title: 'x', criteria: ['a', 'b'] }).id)
   assert.deepEqual([t.status, t.round], ['escalated', 1])
@@ -188,7 +226,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // A stalled author is restarted by hand: same round again, no try spent, and it merges.
 {
   const { store, crew } = rig([true], { hang: true })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const id = crew.addTicket(p.id, { title: 'x', criteria: ['a', 'b'] }).id
   await until(() => store.tickets()[0].status === 'working')
   await crew.act(id, 'restart')
@@ -202,7 +240,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // the first, the board hears about it, and only the last merge closes the issue.
 {
   const { store, crew, merged, prompts, told } = rig([true, true])
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   assert.equal((await crew.cards(p.id))[0].onRail, false)
   await crew.take(p.id, 7, 'from the board')
   const goal = await until(() => store.goals().find(g => g.status === 'ready'))
@@ -228,7 +266,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 {
   const card = { number: 7, title: 'from the board', column: 'todo', priority: 'normal', cycle: false, updated_at: 't1' }
   const { store, crew, told } = rig([true, true], { handed: [{ ...card, by: 'You' }, { ...card, number: 8, by: 'stranger' }, { ...card, number: 9, by: null }] })
-  await crew.openProject('.')
+  await crew.openProject(HERE)
   await crew.openProject('/elsewhere')
   await crew.watch()
   await until(() => store.goals()[0]?.status === 'ready')
@@ -245,7 +283,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   let open!: () => void
   const o = { handed: [card], briefGate: new Promise<void>(r => (open = r)) }
   const { store, crew, told } = rig([true, true], o)
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const polling = crew.watch()
   await until(() => told.includes('brief 7'))
   await assert.rejects(crew.take(p.id, 7, 'from the board'), /already on the rail/)
@@ -258,7 +296,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 {
   const card = { number: 7, title: 'from the board', column: 'todo', priority: 'normal', cycle: false, by: 'you' }
   const { store, crew } = rig([], { plan: { tickets: [] }, handed: [card] })
-  await crew.openProject('.')
+  await crew.openProject(HERE)
   await crew.watch()
   await until(() => store.goals()[0]?.status === 'failed')
   assert.match(store.goals()[0]!.note, /found nothing to do/, 'an empty plan says so in words')
@@ -277,14 +315,14 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
     [{ plan: { tickets: [] }, planText: '{\n  "tickets": [ ]\n}' }, /^the planner found nothing to do\. Add detail/],
   ] as const) {
     const r = rig([], o)
-    const pr = await r.crew.openProject('.')
+    const pr = await r.crew.openProject(HERE)
     r.crew.plan(pr.id, 'x')
     await until(() => r.store.goals()[0]?.status === 'failed')
     assert.match(r.store.goals()[0]!.note, want)
   }
 
   const down = rig([], { handed: [card], briefFails: true })
-  const q = await down.crew.openProject('.')
+  const q = await down.crew.openProject(HERE)
   await down.crew.watch()
   await down.crew.watch()
   const tracked = () => down.store.events({ project_id: q.id }).filter(e => e.kind === 'tracker').map(e => e.data.did)
@@ -294,7 +332,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 {
   const o = { handed: [], handedFails: true }
   const { store, crew } = rig([], o)
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   await crew.watch()
   await crew.watch()
   assert.deepEqual(store.events({ project_id: p.id }).filter(e => e.kind === 'tracker').map(e => e.data.did), ['board unreadable'], 'said once')
@@ -306,7 +344,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   const card = { number: 7, title: 'from the board', column: 'todo', priority: 'normal', cycle: false, by: 'you' }
   const o: { handed: (typeof card)[]; handedFails?: boolean } = { handed: [card] }
   const { store, crew } = rig([true, true], o)
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   await crew.watch()
   await crew.take(p.id, 5, 'taken by hand')
   await until(() => store.goals().every(g => g.status === 'ready') && store.tickets().length === 4)
@@ -328,7 +366,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // An author that reports BLOCKED goes to a human, not to the reviewer.
 {
   const { store, crew, prompts } = rig([], { report: 'Status: BLOCKED\nVerified: nothing; the API needs a key I do not have' })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const t = await settled(store, crew.addTicket(p.id, { title: 'x', criteria: ['a', 'b'] }).id)
   assert.equal(t.status, 'escalated')
   assert.match(t.note, /needs a decision[\s\S]*needs a key/)
@@ -338,7 +376,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // A typed goal filed on the tracker first; a stuck ticket blocks its issue.
 {
   const { store, crew, told } = rig([], { plan: { tickets: [TWO.tickets[0]] } })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const goal = await crew.compose(p.id, 'make retries sane\nmore detail', true)
   assert.equal(goal.issue, 9)
   await until(() => store.goals()[0].status === 'ready')
@@ -351,13 +389,13 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 // Forgetting a project is refused while a ticket is queued, and takes its goals, tickets and journal with it.
 {
   const { store, crew } = rig([])
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   store.patchProject(p.id, { running: false })
   crew.addTicket(p.id, { title: 'busy' })
   await assert.rejects(crew.forgetProject(p.name, ''), /1 ticket queued or running/)
   for (const t of store.tickets()) store.patchTicket(t.id, { status: 'dropped' })
   store.log(p.id, null, 'human', {})
-  await crew.forgetProject('', '.')
+  await crew.forgetProject('', HERE)
   assert.deepEqual([store.projects(), store.tickets(), store.events({})], [[], [], []])
   await assert.rejects(crew.forgetProject('nope', ''), /no project nope/)
 }
@@ -417,7 +455,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   await next.spawn({ cwd: '/repo', text: 'two' })
   const after = new Sessions(ws, store, () => 3_000_000, undefined, hang, () => cap)
   assert.deepEqual(after.spawns().map(s => [s.task, s.ok, s.done]), [['two', false, 3_000_000], ['one', false, 3_000_000], ['add a retry to fetchUser', true, 1_000_000]])
-  assert.match(after.spawns()[0].result!, /yap restarted while it ran/)
+  assert.match(after.spawns()[0].result!, /yap restarted while it worked/)
   await after.spawn({ cwd: '/repo', text: 'three' })
 }
 
@@ -601,7 +639,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 {
   const said: [Goal, Project][] = []
   const { store, crew, ws } = rig([true, true], { reported: (g, p) => said.push([g, p]) })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const goal = await crew.compose(p.id, 'make retries sane', false, 'aaaa1111')
   const other = await crew.compose(p.id, 'something else', false)
   await until(() => store.goals().filter(g => g.status === 'ready').length === 2)
@@ -628,7 +666,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
 {
   const said: [Goal, string | undefined][] = []
   const { store, crew } = rig([false, false, false, false], { plan: { tickets: [{ title: 'only', body: '', criteria: ['a', 'b'], deps: [] }] }, reported: (g, _p, stuck) => said.push([g, stuck]) })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const goal = await crew.compose(p.id, 'make retries sane', false, 'aaaa1111')
   await until(() => store.goals().find(g => g.status === 'ready'))
   crew.startGoal(goal.id)
@@ -1096,7 +1134,7 @@ assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true)
   await back('chat', { project: 'app', text: 'carry on', thread })
   await until(() => runs.length === 5)
   assert.deepEqual([runs[4].chat.session, runs[4].chat.resume], [runs[0].chat.session, true])
-  await assert.rejects(back('chat.diff', { thread: half.thread }), is409(/isn't there yet/))
+  await assert.rejects(back('chat.diff', { thread: half.thread }), is409(/isn't ready yet/))
   await back('chat.drop', { thread })
   await back('chat.drop', { thread: half.thread })
   assert.deepEqual(cleaned.map(c => c[2]), [branch, `yap/12-${half.thread}`], 'dropped after a restart: worktree and branch go')
@@ -1193,7 +1231,7 @@ assert.equal(rooted('Read c:\\users\\x\\app\\src\\a.ts', 'C:/Users/X/app', true)
   assert.equal(gh.length, 3, 'one that is there already is found, not opened twice')
   await ws.cleanup(repo, wt, 'yap/12-x')
   assert.equal(existsSync(wt), false)
-  await assert.rejects(ws.changes(wt, 'main'), /worktree is gone/)
+  await assert.rejects(ws.changes(wt, 'main'), /copy of the project is gone/)
   rmSync(dir, { recursive: true, force: true })
 }
 assert.equal(rooted('Read /repo/src/a.ts and /repo2/b', '/repo', false), 'Read src/a.ts and /repo2/b')
@@ -1491,7 +1529,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
 // The gate squashes the commit the reviewer saw, never whatever the branch points at by then.
 {
   const { store, crew, squashed } = rig([true], { plan: { tickets: [TWO.tickets[0]] } })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const g = crew.plan(p.id, 'one')
   await until(() => store.goals()[0].status === 'ready')
   crew.startGoal(g.id)
@@ -1502,7 +1540,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
 // A diff that touches agent config the ticket never named goes to a human before any reviewer runs in it.
 {
   const { store, crew, prompts } = rig([true], { plan: { tickets: [TWO.tickets[0]] }, diff: 'diff --git a/.claude/settings.json b/.claude/settings.json' })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   const g = crew.plan(p.id, 'one')
   await until(() => store.goals()[0].status === 'ready')
   crew.startGoal(g.id)
@@ -1515,7 +1553,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
 // A daemon that died after the base moved: the receipt on the base marks the ticket merged on restart.
 {
   const { store, crew } = rig([], { landed: 'feed123' })
-  const p = await crew.openProject('.')
+  const p = await crew.openProject(HERE)
   store.patchProject(p.id, { running: false })
   const t = crew.addTicket(p.id, { title: 'mid-gate' })
   store.patchTicket(t.id, { status: 'gate', round: 1 })

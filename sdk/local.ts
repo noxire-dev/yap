@@ -53,6 +53,8 @@ export interface Message {
   at: number
   /** spawn: whether it finished or failed. */
   ok?: boolean
+  /** spawn: a person stopped it. */
+  stopped?: true
 }
 
 /** What `watch` hears. `repo` is the repo's main checkout, normalized (forward slashes, lowercase on Windows). */
@@ -124,7 +126,7 @@ export interface Spawn {
   /** How many lines its log has had; one a tool call. */
   steps: number
   /** With an `id`: what it did as it went, one line a tool call, after `since`. Claude Code only. */
-  log?: { n: number; at: number; line: string }[]
+  log?: { n: number; at: number; line: string; you?: true }[]
 }
 
 /** A refusal: 400 a bad call, 403 a wrong token, 429 too many spawns running; 0 the daemon is not there. */

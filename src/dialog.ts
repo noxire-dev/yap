@@ -16,7 +16,7 @@ export class Dialog implements Human {
     try {
       p = spawn(cmd, { stdout: 'pipe', stderr: 'ignore', stdin: 'ignore', env: { ...process.env, YAP_Q: question }, windowsHide: true, timeout: WAIT + 5000 })
     } catch {
-      throw new Error('this needs a yes on the desktop and there is no dialog here (zenity on Linux); YAP_YOLO=1 on the daemon skips the question')
+      throw new Error("This needs your yes in a box on the screen, and this computer can't show one. On Linux, install zenity. A yap started with YAP_YOLO=1 doesn't ask")
     }
     const out = await new Response(p.stdout).text()
     const code = await p.exited

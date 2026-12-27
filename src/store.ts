@@ -7,6 +7,8 @@ type Table = 'project' | 'goal' | 'ticket'
 // indexes when a project passes a few thousand tickets.
 export class SqliteStore implements Store {
   constructor(private db: Database) {
+    // Before anything else: after a crash the first statement rebuilds the journal, and another yap may be doing so.
+    db.run('PRAGMA busy_timeout = 10000')
     db.run('PRAGMA journal_mode = WAL')
     for (const t of ['project', 'goal', 'ticket'])
       db.run(`CREATE TABLE IF NOT EXISTS ${t} (id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)`)

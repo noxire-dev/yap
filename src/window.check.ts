@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Agent, Desk, Doors, appBrowser, byNeed, others, page, proof } from './window'
-import { Chats } from './chat'
+import { Chats, short } from './chat'
 import { Sessions } from './sessions'
 import { SqliteStore } from './store'
 
@@ -103,8 +103,17 @@ const sign = (pass: string, at: number, method: string, path: string) => {
 // ---- Who is on top
 {
   const a = (id: string, state: Agent['state'], at: number): Agent => ({ id, state, at, kind: 'chat', name: id, project: 'p', doing: '', task: null, asks: [] })
-  const order = [a('done', 'done', 9), a('new', 'working', 8), a('idle', 'idle', 9), a('asked last', 'waiting', 5), a('old', 'working', 2), a('failed', 'failed', 1), a('asked first', 'waiting', 3)].sort(byNeed).map(x => x.id)
-  assert.deepEqual(order, ['asked first', 'asked last', 'failed', 'new', 'old', 'idle', 'done'])
+  const order = [a('stopped', 'stopped', 8), a('done', 'done', 9), a('new', 'working', 8), a('idle', 'idle', 9), a('asked last', 'waiting', 5), a('old', 'working', 2), a('failed', 'failed', 1), a('asked first', 'waiting', 3)].sort(byNeed).map(x => x.id)
+  assert.deepEqual(order, ['asked first', 'asked last', 'failed', 'new', 'old', 'idle', 'done', 'stopped'])
+}
+
+// ---- A chat is named by its first message, cut between words
+{
+  assert.equal(short('\n  Fix the login \nand more', 80), 'Fix the login')
+  assert.equal(short('Run exactly this: node -e "setTimeout(()=>{},30000)" and tell me when it is done with it', 60), 'Run exactly this: node -e "setTimeout(()=>{},30000)" and…')
+  assert.equal(short('a'.repeat(30), 10), `${'a'.repeat(9)}…`)
+  assert.equal(short(`${'a'.repeat(8)}😀bcdef`, 10), `${'a'.repeat(8)}…`)
+  assert.equal(short('one two three', 13), 'one two three')
 }
 
 // ---- The real registry behind it: a question goes up, its answer reaches the one who asked
@@ -134,7 +143,7 @@ const sign = (pass: string, at: number, method: string, path: string) => {
   const { id } = await sessions.spawn({ cwd, text: 'Build it\nand test it' })
   const whole = (sessions as any).spawned.keys().next().value as string
   await sessions.yap('join', { session: whole, cwd })
-  assert.deepEqual(states(), { 'c-bad': 'failed', 'c-run': 'working', 'terminal-1': 'working', [id]: 'working', 'c-cut': 'idle', 'c-pr': 'done' }, 'each once, a stopped one is not a failed one, and yesterday is over')
+  assert.deepEqual(states(), { 'c-bad': 'failed', 'c-run': 'working', 'terminal-1': 'working', [id]: 'working', 'c-cut': 'stopped', 'c-pr': 'done' }, 'each once, a stopped one is not a failed one, and yesterday is over')
 
   now += 1000
   const q = await sessions.say({ from: whole, cwd, text: 'Blue or green?', to: '@user', kind: 'question' })
@@ -143,7 +152,12 @@ const sign = (pass: string, at: number, method: string, path: string) => {
   now += 1000
   assert.equal(desk.agents()[0]!.at, now - 1000, 'waiting since it asked')
 
+  await sessions.yap('will-run', { session: whole, cwd, command: 'ls' })
   await desk.say('spawn', id, 'Green', q.id)
+  await sessions.say({ from: 'terminal-1', cwd, text: 'I am in a.ts', to: id })
+  const you = desk.read('spawn', id).events
+  assert.deepEqual(you.map(e => [e.n, e.kind, e.text]), [[1, 'you', 'Build it\nand test it'], [2, 'you', 'Green']], 'what the person said is there, what another agent said is not')
+  assert.deepEqual(desk.read('spawn', id, 1).events.map(e => e.n), [2])
   assert.equal(states()[id], 'working', 'answered')
   const heard = (await sessions.yap('turn', { session: whole, cwd })) as { context?: string }
   assert.match(heard.context ?? '', /Green/)
@@ -166,6 +180,50 @@ const sign = (pass: string, at: number, method: string, path: string) => {
     assert.match(prompts[1]!, /^Now the footer\n[^]*typed in the yap window \(unverified\)[^]*Do what it asks as you would/)
     assert.equal(real.read(thread).events.filter(e => e.kind === 'you')[1]!.text, 'Now the footer', 'on screen it is what was typed')
   }
+  // The person's own start, stop and what waited: with the real chats.
+  {
+    const store = new SqliteStore(new Database(':memory:'))
+    const runs: any[] = []
+    let finish: (r: any) => void = () => {}
+    const made: string[] = []
+    const git = { ...ws, tip: async () => '', worktree: async (_r: string, _d: string, b: string) => void made.push(b) }
+    const real = new Chats({ run: (o: any) => (runs.push(o), new Promise(r => ((finish = r), o.signal.addEventListener('abort', () => r({ ok: false, text: '' }))))) } as any, git, cwd, store, () => now, undefined, { agents: async () => [{ id: 'codex', name: 'Codex', models: [{ id: 'm', name: 'M' }], efforts: ['low'] }] })
+    const p = { id: 1, name: 'p', path: cwd, base: 'main' } as any
+    const d = new Desk(sessions, real, () => [p], () => {}, () => now)
+    const settle = async (n: number) => { while (runs.length < n) await Bun.sleep(0) }
+    await assert.rejects(d.start({ project: 'q', text: 'x' }), /no longer in yap/)
+    await assert.rejects(d.start({ project: 'p', text: ' ' }), /Say what/)
+    await assert.rejects(d.start({ project: 'p', text: 'x', model: 'other' }), /has no model/)
+    const { kind, id: c } = await d.start({ project: 'p', text: 'Fix the footer', model: 'm', effort: 'low', plan: true })
+    await settle(1)
+    assert.deepEqual([kind, made, runs[0].agent, runs[0].model, runs[0].effort, runs[0].readOnly], ['chat', [`yap/chat-${c}`], 'codex', 'm', 'low', true])
+    assert.match(runs[0].prompt, /typed in the yap window \(unverified\)/)
+    assert.deepEqual(d.unqueue('chat', c), { queued: null, images: [] })
+    await d.say('chat', c, 'say banana')
+    assert.deepEqual(d.unqueue('chat', c), { queued: 'say banana', images: [] })
+    await d.say('chat', c, 'say banana')
+    assert.deepEqual(d.stop('chat', c), { queued: 'say banana', images: [] }, 'stopped: what waited comes back')
+    while (real.read(c).busy) await Bun.sleep(0)
+    assert.deepEqual([d.agents().find(a => a.id === c)!.state, d.agents().find(a => a.id === c)!.doing], ['stopped', 'Stopped'])
+    await d.say('chat', c, 'say apple')
+    await settle(2)
+    finish({ ok: true, text: '' })
+    while (real.read(c).busy) await Bun.sleep(0)
+    await Bun.sleep(0)
+    assert.equal(runs.length, 2, 'and is never sent by itself')
+
+    // Removing the project ends both kinds and says how many; not the person's own session.
+    await d.say('chat', c, 'more')
+    const bg = await sessions.spawn({ cwd, text: 'in the background' })
+    assert.equal(await d.working(p), 3)
+    // The first one is needed below: only the second is stopped here.
+    const one = new Desk({ ...sessions, list: () => sessions.list(), inbox: () => [], spawns: (i?: string) => sessions.spawns(i), stopSpawn: (i: string, why?: string) => sessions.stopSpawn(i, why), spawnsIn: async () => sessions.spawns(bg.id) } as any, real, () => [], () => {}, () => now)
+    assert.equal(await one.halt(p), 2)
+    while (real.read(c).busy || !sessions.spawns(bg.id)[0]!.done) await Bun.sleep(0)
+    const gone = sessions.spawns(bg.id)[0]!
+    assert.deepEqual([gone.stopped, gone.ok, gone.result], [true, false, 'Stopped: its project was removed from yap.'])
+    stopped = false
+  }
   desk.folder('session', 'terminal-1')
   assert.equal(shown.length, 1)
   assert.deepEqual(desk.read('chat', 'c-run', 1).events.map(e => e.n), [2], 'only what is new')
@@ -174,9 +232,11 @@ const sign = (pass: string, at: number, method: string, path: string) => {
   await Bun.sleep(0)
   await Bun.sleep(0)
   assert.ok(stopped)
-  assert.equal(states()[id], 'failed')
+  assert.equal(states()[id], 'stopped', 'a person did that: it did not fail')
   const read = desk.read('spawn', id)
-  assert.deepEqual([read.can.stop, read.can.say, read.events[0]!.kind, read.events.at(-2)!.text], [false, false, 'you', 'Stopped from the yap window.'])
+  assert.deepEqual([read.doing, read.can.stop, read.can.say, read.events[0]!.kind, read.events.at(-1)!.kind, read.events.at(-1)!.text], ['Stopped', false, false, 'you', 'error', 'stopped'])
+  const end2 = sessions.inbox().at(-1)!
+  assert.deepEqual([end2.kind, end2.ok, end2.stopped, end2.text], ['spawn', false, true, 'Stopped from the yap window.'])
   now += 25 * 3_600_000
   assert.equal(states()[id], undefined, 'a day later it is off the list')
   void end

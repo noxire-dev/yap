@@ -142,6 +142,16 @@ function imagesOf(images: unknown): Picture[] {
 
 const conflict = (why: string, status = 409) => Object.assign(new Error(why), { status })
 
+/** The first line with something on it, cut between words when it is too long. */
+export function short(s: string, max: number) {
+  const one = s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
+  if (one.length <= max) return one
+  const cut = one.slice(0, max - 1)
+  const word = one[max - 1] === ' ' ? cut : cut.slice(0, cut.lastIndexOf(' ') + 1)
+  // One word longer than half of it is cut all the same, though never in the middle of a letter.
+  return `${(word.length > max / 2 ? word : cut.replace(/[\uD800-\uDBFF]$/, '')).trimEnd()}…`
+}
+
 /** The files with as many patches as fit, the smallest first, so one lockfile doesn't cost the rest theirs. */
 export function fitted(files: Change[], max = DIFF_BYTES) {
   const bytes = (x: unknown) => Buffer.byteLength(JSON.stringify(x))
@@ -409,7 +419,7 @@ export class Chats {
     let heard = false
     let well = false
     t.turn = t.ready
-      .catch(e => Promise.reject(new Error(`couldn't make the chat's worktree: ${e?.message ?? e}`)))
+      .catch(e => Promise.reject(new Error(`the agent's own copy of the project could not be made: ${e?.message ?? e}`)))
       .then(async () => {
         if (setup) await this.prepare(t, setup, run.signal)
         // Stopped before the agent began: it has no session to resume.
@@ -569,7 +579,7 @@ export class Chats {
   private worktree(id: string) {
     const t = this.thread(id)
     if (!t.branch) throw new Error('this chat has no branch: it was started without edits')
-    if (!t.made) throw conflict("the chat's worktree isn't there yet")
+    if (!t.made) throw conflict("the agent's copy of the project isn't ready yet")
     return { t, branch: t.branch }
   }
 
@@ -669,16 +679,16 @@ export class Chats {
   open(id: string, where: unknown) {
     if (where !== 'editor' && where !== 'folder') throw new Error('in is editor or folder')
     const { t } = this.worktree(id)
-    if (!existsSync(t.cwd)) throw conflict('the worktree is gone from this machine')
+    if (!existsSync(t.cwd)) throw conflict("the agent's copy of the project is gone from this computer")
     const show = where === 'folder' ? this.more.folder : (this.more.editor ?? openEditor)
     if (!show) throw conflict('this computer has no folder window')
     show(t.cwd)
     return {}
   }
 
-  /** Stop what runs in the threads of every project but these. */
-  async halt(but: string[]) {
-    await Promise.all([...this.threads.values()].filter(t => !but.includes(t.project)).map(t => (t.run?.abort(), this.runs.stop(t.id))))
+  /** Stop what runs in the threads of a project. */
+  async halt(project: string) {
+    await Promise.all([...this.threads.values()].filter(t => t.project === project).map(t => (t.run?.abort(), this.runs.stop(t.id))))
   }
 
   private async pull(t: Thread, branch: string, p: Project, title: string, body: string) {
@@ -736,6 +746,6 @@ export class Chats {
     return [...this.threads.values()]
       .filter(t => !project || t.project === project)
       .sort((a, b) => b.at - a.at)
-      .map(t => ({ ...this.card(t), at: t.at, title: (t.events.find(e => e.kind === 'you')?.text ?? '').slice(0, 80) }))
+      .map(t => ({ ...this.card(t), at: t.at, title: short(t.events.find(e => e.kind === 'you')?.text ?? '', 80) }))
   }
 }

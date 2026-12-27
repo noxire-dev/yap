@@ -72,6 +72,8 @@ class Snapshot
     }
 
     public int Working { get { return Agents.FindAll(a => a.Working).Count; } }
+    /// <summary>The ones that end with yap. A session in somebody's own terminal goes on without it.</summary>
+    public int Ending { get { return Agents.FindAll(a => a.Kind != "session" && (a.Working || a.Waiting)).Count; } }
     public int Waiting { get { return Agents.FindAll(a => a.Waiting).Count; } }
 }
 
@@ -108,6 +110,7 @@ class Notices
             // One that came and went between two reads counts too; one from before the icon started does not.
             bool ended = known ? was == "working" || (was == "waiting" && is_ != "idle") : a.At > since;
             if (!ended) continue;
+            // One that is "stopped" is no news: the person did that.
             if (is_ == "failed") all.Add(new Notice { Title = a.Name + " failed", Text = a.Doing != "" ? a.Doing : "Open yap to see why.", Agent = a.Id });
             // A session in somebody's own terminal goes idle at the end of every turn, in front of them.
             else if (is_ == "done" || (is_ == "idle" && known && a.Kind != "session")) all.Add(new Notice { Title = a.Name + " finished", Text = a.Doing != "" ? a.Doing : "Open yap to see what it did.", Agent = a.Id });
@@ -615,7 +618,7 @@ class Tray : NativeWindow
         menu.MenuItems[menu.MenuItems.Count - 1].DefaultItem = true;
         Add("Open Rinai", () => Start("https://rinai.dev/agents"));
         menu.MenuItems.Add("-");
-        Add(now.Working > 0 ? "Quit yap (" + Say.Agents(now.Working) + " working)" : "Quit yap", Quit);
+        Add(now.Ending > 0 ? "Quit yap (" + Say.Agents(now.Ending) + " working)" : "Quit yap", Quit);
     }
 
     static void Start(string what) { try { Process.Start(new ProcessStartInfo(what) { UseShellExecute = true }).Dispose(); } catch (Exception) { } }
@@ -657,11 +660,12 @@ class Tray : NativeWindow
     void Quit()
     {
         if (asking || quitting) return;
-        if (now.Working > 0)
+        int ending = now.Ending;
+        if (ending > 0)
         {
             asking = true;
             Native.SetForegroundWindow(Handle);
-            bool yes = Native.Confirm(IntPtr.Zero, Load("working", 32).Handle, "Quit yap while " + Say.Agents(now.Working) + (now.Working == 1 ? " is" : " are") + " working?", "The work stops where it is. What is already changed in your files stays.", "Quit yap", "Keep working");
+            bool yes = Native.Confirm(IntPtr.Zero, Load("working", 32).Handle, "Quit yap while " + Say.Agents(ending) + (ending == 1 ? " is" : " are") + " working?", "The work stops where it is. What is already changed in your files stays.", "Quit yap", "Keep working");
             asking = false;
             if (!yes) return;
         }
@@ -793,6 +797,7 @@ static class Selftest
         Is(s.Pid, 7, "pid"); Is(s.Notify, "asks", "notify"); Is(s.Awake, false, "awake");
         Is(s.Working, 1, "working"); Is(s.Waiting, 1, "waiting"); Is(Say.Head(s), "1 agent needs you, 1 working", "head");
         Is(Say.Top(s)[0].Id, "b", "the one that asks is first");
+        Is(Of(A("a", "chat", "working", "", 1) + "," + A("b", "spawn", "waiting", Q("q"), 1) + "," + A("c", "session", "working", "", 1) + "," + A("d", "session", "waiting", Q("q"), 1) + "," + A("e", "chat", "stopped", "", 1), "all").Ending, 2, "Quit ends no session in a terminal");
         Is(Snapshot.Parse("{}").Agents.Count, 0, "an answer without agents"); Is(Snapshot.Parse("[]").Awake, true, "an answer of another shape");
         Is(Say.Head(new Snapshot()), "No agent is working", "nothing on");
 
@@ -810,6 +815,7 @@ static class Selftest
         Is(Read(n, A("c", "session", "idle", "", 1), "all"), "", "a session in a terminal goes idle");
         Is(Read(n, A("d", "spawn", "failed", "", 200), "all"), "d failed", "one that came and failed between two reads");
         Is(Read(n, A("e", "spawn", "done", "", 50), "all"), "", "one that ended before the icon started");
+        Is(Read(n, A("g", "chat", "working", "", 200), "all") + Read(n, A("g", "chat", "stopped", "", 200), "all") + Read(n, A("h", "spawn", "stopped", "", 200), "all"), "", "one the person stopped");
         Is(Read(n, A("f", "spawn", "working", "", 200), "asks"), "", "asks only: starts");
         Is(Read(n, A("f", "spawn", "failed", "", 200), "asks"), "", "asks only: a failure is not told");
         Is(Read(n, A("f", "spawn", "waiting", Q("q2"), 200), "asks"), "f asks you", "asks only: a question is");

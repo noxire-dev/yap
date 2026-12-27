@@ -56,9 +56,9 @@ Six more read the repo `cwd` sits in, for a harness or a tool, and change nothin
 |---|---|
 | `hello` | `{ protocol: "yap", version, verbs, extensions }` |
 | `sessions` | its live sessions: `[{ id, name, top, repo, started, at, doing?, busy?, files, conflicts, undelivered, unanswered }]`, `files` relative to `top`; `doing` what it said it is working on; `conflicts` is `[{ with, files }]`, the peers whose working tree would conflict with its own; `undelivered` is `[{ id, from, text }]`, messages it never acked after three deliveries; `unanswered` is `[{ id, to, kind, text }]`, its questions and blockers nobody has replied to with `re`, `to` `the user` for one asked of the person |
-| `inbox` | `since`, optional, a `seq`. What sessions in the repo said to the user and how background sessions the user started ended, oldest first, after `since`: `[{ id, seq, kind: "say" \| "question" \| "blocker" \| "spawn", origin, from, sender, text, at, re?, ok?, repo }]`. The newest 200 are kept, across restarts. |
+| `inbox` | `since`, optional, a `seq`. What sessions in the repo said to the user and how background sessions the user started ended, oldest first, after `since`: `[{ id, seq, kind: "say" \| "question" \| "blocker" \| "spawn", origin, from, sender, text, at, re?, ok?, stopped?, repo }]`. The newest 200 are kept, across restarts. |
 | `notes` | its board, newest first: `[{ id, ts, author, text, repo }]` |
-| `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, result?, steps }]`. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
+| `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, stopped?, result?, steps }]`. `stopped`: a person stopped it; `ok` is false then. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only, and what the user said to it, marked `you`. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line, you? }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
 | `claims` | its live claims, every worktree: `[{ id, session, name, top, path, why, expires }]`, `path` relative to `top` |
 
 ## Core and extensions
@@ -89,10 +89,10 @@ An answer has up to five parts, and an agent maps each to what it has:
 - `deny` with a `reason`: only on `will-run`. The agent must not run the command and tells the model why.
 - `messages`: the messages `context` just delivered, as data, for a harness to show. The model already has them
   in `context`; a harness doesn't parse that. Each is
-  `{ id, seq, kind: "say" | "question" | "blocker" | "note" | "spawn" | "conflict" | "goal", origin, from, sender, text, at, re?, ok? }`: `seq` only
+  `{ id, seq, kind: "say" | "question" | "blocker" | "note" | "spawn" | "conflict" | "goal", origin, from, sender, text, at, re?, ok?, stopped? }`: `seq` only
   goes up, across repos and daemon restarts; `origin` is `session`,
   `user`, `local` (see Trust) or `yap` (the daemon itself), `from` as the model reads it (`session @auth`, `the user`,
-  `an unverified local process`), `sender` the sending session's id (`""` without one), `re` the id of the message it answers, `ok` on a spawn's end. On a
+  `an unverified local process`), `sender` the sending session's id (`""` without one), `re` the id of the message it answers, `ok` on a spawn's end, with `stopped` when a person stopped it. On a
   `conflict`, `from` and `sender` are the other side and `text` the conflicting files, one per line, empty once clean.
   A `goal` is the crew reporting on a goal the session handed it (`yap goal` from inside the session): with `ok`,
   the summary, once its last ticket merges; without, a ticket that needs a human (`t<id> "<title>": <why>`), each
@@ -146,7 +146,8 @@ answer then carries the message and instructions in `context`. Rules:
   it on is confirmed on the desktop (`POST /api/handoffs {mode}`), since every agent holds the token; turning it
   off isn't. The setting lives in the daemon's store, not in a file an agent could write.
 - What would skip a check (approving past the reviewer, changing a gate, forgetting a project) is confirmed on
-  the desktop, which the token holder can't do. Not part of YAP; it belongs to the crew.
+  the desktop, which the token holder can't do. Without a yes the answer is an error with `code: "declined"`. Not part
+  of YAP; it belongs to the crew.
 
 ## Folders yap works in
 
@@ -161,6 +162,11 @@ A session can be in a repo somebody else wrote, so what lies in the folder is ne
 - A `yap` typed in a folder drops what the folder's `.env` set, since no flag can reach it: Bun's launcher on Windows and `env` on Linux
   read a `#!` line with flags in ways that exclude each other. For the same reason that folder's `bunfig.toml` is still read
   then, before yap's first line, and Bun's Windows launcher looks for `bun.exe` in the folder when none is beside it.
+- In a worktree yap made, yap's own git takes the repository from the project's side (`GIT_DIR`) and never from the `.git`
+  lying there, which a sandboxed agent could have replaced by one whose config runs a program. No hook runs there and no
+  repository inside the tree is asked how it is. A push still uploads what the repo keeps in Git LFS, whose hook would have
+  done it. The crew's own commits and merges do run the project's hooks: its agents have no sandbox. A tree that belongs to
+  no project of yap's is left alone.
 - A project's own commands (`gate`, `setup`, `dev`) and the agents run what is in the repo: that is what they are for.
 
 ## The wire
@@ -295,21 +301,35 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
 `yap app` opens the page in `src/app/` as a window. It is one client of the daemon among others, over `/api/*`:
 
 - **Signing in.** `POST /api/app/ticket` (needs the token; `agent`, optional, an agent's id to open at) answers `{ url }`,
-  a link that works once, within a minute. Opening it sets a cookie (`HttpOnly`, `SameSite=Strict`, 30 days, signed
-  with the token, so it outlives a restart and ends with the token). The cookie opens `/api/*` only, never `/yap/*` or
-  the hooks, and only to the daemon's own page: a request another port's page made is refused, though a browser sends
-  it the cookie, and a change has to carry the daemon's origin.
+  a link that works once, within a minute. The page trades the ticket for a key (`POST /api/app/enter`), good for 30 days,
+  over a restart too, and until the token changes. It keeps the key for its own port and signs each call with it
+  (`x-yap-page`, or `?page=` for the stream). A signed call is for one method and path, good for a minute, and opens
+  `/api/*` only, never `/yap/*` or the hooks.
 - `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, line: { relay, connected }, browsers,
   agents, projects, settings, login, tray }`. An agent is `{ id, kind, name, project, state, doing, task, at, asks }`:
-  `kind` is `chat` (from a browser), `spawn` or `session` (in a terminal); `state` is `waiting`, `failed`, `working`,
-  `idle` or `done`, in that order, the longest wait first; `at` is when it got there; `asks` its open questions to the
-  user. One that ended leaves the list after a day. `GET /api/stream` pings when it changed.
+  `kind` is `chat` (from a browser or the window), `spawn` or `session` (in a terminal); `state` is `waiting`, `failed`,
+  `working`, `idle`, then `done` and `stopped` together, the longest wait first; `at` is when it got there; `asks` its open
+  questions to the user. `stopped`: a person stopped it. That is no failure and no news, so the icon says nothing. One that
+  ended leaves the list after a day. `GET /api/stream` pings when it changed.
 - `GET /api/agents/<kind>/<id>?after=<n>` reads one: its `events` after `n`, `branch`, `pr`, `files`, and what `can` be
-  done with it. `POST …/say` (`text`, and `re` to answer a question), `…/stop` (a chat's turn, or a spawn) and
-  `…/folder` act on it. A message to a spawn or a session arrives as `the user, through the yap window (unverified)`:
-  any local process with the token can open a window, so it claims no more.
+  done with it. A spawn's events have what the person said to it meanwhile as `you`; one that was stopped ends with an
+  `error` event whose text is `stopped`, of a chat or a spawn. `POST …/say` (`text`, and `re` to answer a question),
+  `…/stop` (a chat's turn, or a spawn) and `…/folder` act on it. A message arrives as `the user, through the yap window
+  (unverified)`: any local process with the token can open a window, so it claims no more.
+- Stopping a chat here takes back the message that waited for its turn to end, so it is never sent by itself: `…/stop`
+  answers `{ queued, images }`, its text or null and its images' names. `POST …/unqueue` answers the same and leaves the
+  turn running. The remote `chat.stop` leaves the message waiting.
+- `GET /api/agents/options` answers `{ agents }`, the list `hello` has. `POST /api/agents { project, text, agent?, model?,
+  effort?, plan? }` starts one, `project` being the name, and answers `{ kind: "chat", id }`: a chat with edits, in a
+  worktree of its own. Without `agent` it is the first of the list.
 - `POST /api/browsers/offer` and `/open`, `DELETE /api/browsers/<id>`, `PATCH /api/settings` (`spawns`, `notify`,
   `awake`, `login`), `POST /api/projects/pick` (the computer's own folder box), `PATCH /api/projects/<id>`.
+  `DELETE /api/browsers/offer` ends the code that is out, or about to be. A code lives in memory: one made before
+  `startedAt` is dead.
+- `POST /api/projects { path, init? }` adds the project of a folder. What is wrong with the path comes as `code` beside
+  `error`: `no_path` (empty, or not a whole path), `no_folder`, `not_folder`, or `no_history` (no git, or no commit yet;
+  `init: true` makes both). `POST /api/projects/forget { name }` removes one and stops the chats and spawns working in it;
+  the question on the screen says how many, and the answer has it as `stopped`. Sessions in a terminal go on.
 
 `/app?demo=<scene>` draws it without a daemon's data, for pictures; the scenes are listed in `src/app/demo.js`.
 
@@ -470,7 +490,7 @@ token was given it by the user.
 | `hello` | | `{ protocol: "yap", version: 2, name, agents, verbs, extensions }`; `name` is the computer's, `agents` is `[{ id, name, models: [{ id, name }], efforts }]` for what is installed there (`claude`, `codex`), the first model being the default; the remote extensions are `board`, `spawn`, `doing`, `inbox`, `held`, `chat`, `board-chat`, `task-chat`, `agents`, `run`, `update`, `queue` and `images` |
 | `projects` | | `[{ name, base, board, setup, dev }]`; `setup` and `dev` are the project's commands, `''` when not set, and no remote call takes one; `board` is the project's Rinai board, `owner/repo`, or null |
 | `sessions` | | live sessions in projects: `[{ project, id, name, at, files, doing?, busy?, unanswered }]`; `busy` is whether it is mid-turn (absent until a hook has said; a turn the user interrupts reports no end, so read it beside `at`); `unanswered` is `[{ id, kind, text }]`, its questions and blockers to the user nobody has answered |
-| `spawns` | `id`?, `since`? | background sessions in projects, newest first: `[{ project, id, name, task, from, started, done?, ok?, result?, steps }]`; `id` picks one and adds its `log` after line `since`, as locally |
+| `spawns` | `id`?, `since`? | background sessions in projects, newest first: `[{ project, id, name, task, from, started, done?, ok?, stopped?, result?, steps }]`; `id` picks one and adds its `log` after line `since`, as locally |
 | `notes` | `project` | the project's board |
 | `note` | `project`, `text` | pins a note |
 | `say` | `project`, `text`, `to`?, `kind`?, `re`? | messages a session there, or all of them: `{ id, to, woke }`. With `re`, the id (or 8 characters of it) of a session's question or blocker, it answers it: with no `to` it goes to the asker and leaves its `unanswered`, and one nobody is waiting on is refused |

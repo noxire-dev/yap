@@ -144,6 +144,10 @@ export interface Change {
 
 /** Git worktrees plus the one shell command the gate runs in them. */
 export interface Workspace {
+  /** What is at this path. */
+  at(path: string): 'nothing' | 'file' | 'folder'
+  /** Whether the repo `repo` is has a commit. */
+  begun(repo: string): Promise<boolean>
   /** The repo a directory sits in, or null. */
   root(dir: string): Promise<string | null>
   /** The working tree a directory sits in and the repo's shared git dir (one per repo, across worktrees), or null. */
@@ -154,7 +158,7 @@ export interface Workspace {
   snapshot(top: string): Promise<string | null>
   /** Files that would conflict merging commits `a` and `b`, [] when they merge cleanly, null when git can't tell. */
   conflicts(dir: string, a: string, b: string): Promise<string[] | null>
-  /** Make `dir` a repo with one commit, so the crew has a base to branch from. */
+  /** Make `dir` a repo with one commit, so the crew has a base to branch from. One that is a repo gets the commit. */
   init(dir: string): Promise<void>
   /** Current branch of a repo, or null if `repo` isn't one. */
   branch(repo: string): Promise<string | null>
@@ -185,7 +189,7 @@ export interface Workspace {
   update(dir: string, base: string, leave?: boolean): Promise<{ state: 'updated' | 'current' | 'conflicts'; files: string[] }>
   /** Commit everything in a worktree for an agent that can't, with no hook run. `sha` when there was something. Refuses a merge with conflicts in it, `left` being the files. */
   commit(dir: string, message: string): Promise<Ran & { sha?: string; left?: string[] }>
-  /** Push the commit to `branch` on origin. Never forces and never prompts; gives up after five minutes. */
+  /** Push the commit to `branch` on origin, and what it keeps in Git LFS. Runs no hook, never forces and never prompts; gives up after five minutes. */
   push(dir: string, sha: string, branch: string): Promise<Ran>
   /** The pull request for `branch` on `slug`, opened when it has none yet. */
   pull(slug: string, pr: { branch: string; base: string; title: string; body: string }): Promise<{ number: number; url: string }>

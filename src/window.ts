@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { hostname } from 'node:os'
 import { basename, dirname, join, normalize, sep } from 'node:path'
-import { type ChatEvent, type Chats, rooted } from './chat'
+import { type ChatEvent, type Chats, rooted, short } from './chat'
 import type { Project } from './ports'
 import { type Sessions, norm } from './sessions'
 import { spawn, which } from './start'
@@ -15,7 +15,8 @@ export interface Browsers {
   status(): { relay: string | null; connected: boolean; name?: string }
 }
 
-export type AgentState = 'waiting' | 'working' | 'idle' | 'failed' | 'done'
+/** `stopped`: a person did that, so it is no failure and no news. */
+export type AgentState = 'waiting' | 'working' | 'idle' | 'failed' | 'done' | 'stopped'
 
 /** One agent on this computer, as the window and the tray show it. */
 export interface Agent {
@@ -139,22 +140,20 @@ const KEPT = 24 * 60 * 60_000
 /** A session says when a turn starts, not when the person cuts it off: quiet this long, it isn't working. */
 const QUIET = 10 * 60_000
 
-const ORDER: AgentState[] = ['waiting', 'failed', 'working', 'idle', 'done']
+const RANK: Record<AgentState, number> = { waiting: 0, failed: 1, working: 2, idle: 3, done: 4, stopped: 4 }
 
 /** Waiting on you first, the longest wait on top; then the rest by state, newest first. */
 export const byNeed = (a: Agent, b: Agent) =>
-  ORDER.indexOf(a.state) - ORDER.indexOf(b.state) || (a.state === 'waiting' ? a.at - b.at : b.at - a.at) || (a.id < b.id ? -1 : 1)
+  RANK[a.state] - RANK[b.state] || (a.state === 'waiting' ? a.at - b.at : b.at - a.at) || (a.id < b.id ? -1 : 1)
 
-const line = (s: string, max = 160) => {
-  const one = s.split(/\r?\n/).map(l => l.trim()).find(Boolean) ?? ''
-  return one.length > max ? `${one.slice(0, max - 1)}…` : one
-}
+const line = (s: string, max = 160) => short(s, max)
+const STOPPED = 'Stopped'
 
 const WINDOW = 'the yap window'
 
 export class Desk {
   constructor(
-    private sessions: Pick<Sessions, 'list' | 'spawns' | 'inbox' | 'say' | 'stopSpawn'>,
+    private sessions: Pick<Sessions, 'list' | 'spawns' | 'spawnsIn' | 'inbox' | 'say' | 'stopSpawn'>,
     private chats: Chats,
     private projects: () => Project[],
     private show: (path: string) => void = reveal,
@@ -176,10 +175,10 @@ export class Desk {
       const s = theirs.get(sp.id)
       theirs.delete(sp.id)
       const open = sp.done ? [] : asks(s)
-      const last = sp.done ? sp.result : s?.doing || this.sessions.spawns(sp.id)[0]?.log?.at(-1)?.line
+      const last = sp.stopped ? STOPPED : sp.done ? sp.result : s?.doing || this.sessions.spawns(sp.id)[0]?.log?.findLast(l => !l.you)?.line
       return {
         id: sp.id, kind: 'spawn', name: line(sp.task, 120), project: this.project(s?.repo ?? sp.cwd),
-        state: open.length ? 'waiting' : !sp.done ? 'working' : sp.ok ? 'done' : 'failed',
+        state: open.length ? 'waiting' : !sp.done ? 'working' : sp.stopped ? 'stopped' : sp.ok ? 'done' : 'failed',
         doing: line(rooted(last ?? '', sp.cwd)), task: null, at: open.length ? since(open, now) : (sp.done ?? sp.started), asks: open,
       }
     })
@@ -198,11 +197,12 @@ export class Desk {
       if (!known.has(c.project) || (!c.busy && now - c.at > KEPT)) continue
       const events = this.chats.read(c.thread).events
       const end = events.at(-1)
+      const stopped = !c.busy && end?.kind === 'error' && end.text === 'stopped'
       const said = events.findLast(e => e.kind === 'text' || (e.kind === 'error' && e.text !== 'stopped') || (c.busy && e.kind === 'tool'))
       out.push({
         id: c.thread, kind: 'chat', name: line(c.title, 120) || 'New chat', project: c.project,
-        state: c.busy ? 'working' : end?.kind === 'error' && end.text !== 'stopped' ? 'failed' : c.pr ? 'done' : 'idle',
-        doing: line(said?.text ?? ''), task: c.task, at: c.busy ? (events.findLast(e => e.kind === 'you')?.at ?? c.at) : c.at, asks: [],
+        state: c.busy ? 'working' : stopped ? 'stopped' : end?.kind === 'error' ? 'failed' : c.pr ? 'done' : 'idle',
+        doing: stopped ? STOPPED : line(said?.text ?? ''), task: c.task, at: c.busy ? (events.findLast(e => e.kind === 'you')?.at ?? c.at) : c.at, asks: [],
       })
     }
     return out.sort(byNeed)
@@ -226,13 +226,15 @@ export class Desk {
       const s = this.sessions.list().find(s => s.id === id)!
       return { ...a, ...none, files: s.files.slice(-200).reverse(), can: { say: true, stop: false, folder: true } }
     }
-    // A background agent is told once and works to its end: its task is the first event, its last word the last.
+    // A background agent works to its end: its task is the first event, its last word the last.
     const sp = this.sessions.spawns(id)[0]!
     const events: ChatEvent[] = [
       { n: 1, at: sp.started, kind: 'you', text: sp.task },
-      ...(sp.log ?? []).map(l => ({ n: l.n + 1, at: l.at, kind: 'tool' as const, text: rooted(l.line, sp.cwd) })),
+      ...(sp.log ?? []).map(l => ({ n: l.n + 1, at: l.at, ...(l.you ? { kind: 'you' as const, text: l.line } : { kind: 'tool' as const, text: rooted(l.line, sp.cwd) }) })),
     ]
-    if (sp.done) events.push({ n: sp.steps + 2, at: sp.done, kind: sp.ok ? 'text' : 'error', text: sp.result ?? '' }, { n: sp.steps + 3, at: sp.done, kind: 'done', text: '' })
+    // Ends as a chat does that was stopped.
+    if (sp.stopped) events.push({ n: sp.steps + 2, at: sp.done!, kind: 'error', text: 'stopped' })
+    else if (sp.done) events.push({ n: sp.steps + 2, at: sp.done, kind: sp.ok ? 'text' : 'error', text: sp.result ?? '' }, { n: sp.steps + 3, at: sp.done, kind: 'done', text: '' })
     return { ...a, ...none, events: events.filter(e => e.n > after), can: { say: !sp.done, stop: !sp.done, folder: true } }
   }
 
@@ -252,11 +254,59 @@ export class Desk {
     await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: WINDOW })
   }
 
+  /**
+   * An agent of the person's own in a project: a chat with edits in its own copy, as Rinai starts one without a task.
+   * With no agent named it is the first of those installed.
+   */
+  async start(m: { project?: unknown; text?: unknown; agent?: unknown; model?: unknown; effort?: unknown; plan?: unknown }) {
+    const p = this.projects().find(p => p.name === m.project)
+    if (!p) throw new Error('That project is no longer in yap.')
+    const text = String(m.text ?? '').trim()
+    if (!text) throw new Error('Say what the agent should do.')
+    const word = (v: unknown) => (v == null || v === '' ? undefined : String(v))
+    const agent = word(m.agent) ?? (await this.chats.agents())[0]?.id
+    if (!agent) throw new Error('There is no agent on this computer yet. Install Claude Code or Codex first.')
+    const { thread } = await this.chats.say(p, text, undefined, 'edits', null, { agent, model: word(m.model), effort: word(m.effort), plan: m.plan === true, via: WINDOW })
+    return { kind: 'chat' as const, id: thread }
+  }
+
+  /** Stops an agent. A message that waited for a chat's turn to end comes back with it: sent later, by itself, it would surprise. */
   stop(kind: string, id: string) {
     this.find(kind, id)
-    if (kind === 'chat') this.chats.stop(id)
-    else if (kind === 'spawn') this.sessions.stopSpawn(id)
-    else throw new Error('It runs in your own terminal: stop it there.')
+    if (kind === 'chat') {
+      const back = this.unqueue(kind, id)
+      this.chats.stop(id)
+      return back
+    }
+    if (kind !== 'spawn') throw new Error('It runs in your own terminal: stop it there.')
+    this.sessions.stopSpawn(id)
+  }
+
+  /** Takes back the message that waits for a chat's turn to end, if one does. `images` are their names. */
+  unqueue(kind: string, id: string): { queued: string | null; images: string[] } {
+    this.find(kind, id)
+    if (kind !== 'chat') throw new Error('Nothing waits here: it gets what you write at once.')
+    if (this.chats.read(id, Infinity).queued === null) return { queued: null, images: [] }
+    const { text, images } = this.chats.unqueue(id)
+    return { queued: text, images }
+  }
+
+  /** The agents of yap's own that work in a project now; not the sessions in somebody's terminal. */
+  private async at(p: Project) {
+    return { chats: this.chats.list(p.name).filter(c => c.busy).length, spawns: (await this.sessions.spawnsIn(p.path)).filter(sp => !sp.done) }
+  }
+
+  async working(p: Project) {
+    const { chats, spawns } = await this.at(p)
+    return chats + spawns.length
+  }
+
+  /** Stops all that yap runs in a project that was removed, and says how many agents that were. */
+  async halt(p: Project) {
+    const { chats, spawns } = await this.at(p)
+    for (const sp of spawns) this.sessions.stopSpawn(sp.id, 'Stopped: its project was removed from yap.')
+    await this.chats.halt(p.name)
+    return chats + spawns.length
   }
 
   folder(kind: string, id: string) {

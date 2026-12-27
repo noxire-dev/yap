@@ -106,6 +106,9 @@ export function renewLogin(l: Login | null = login(), command = loginCommand) {
   return !!l && outdated(l.value()) && l.set(command())
 }
 
+/** How many of the window's agents end with yap: the chats. Background sessions are counted by the caller, a terminal's go on. */
+export const chatting = (agents: { kind: string; state: string }[]) => agents.filter(a => a.kind === 'chat' && a.state === 'working').length
+
 /** What `yap quit` says instead of quitting while something runs, null when nothing does. */
 export function busy(working: number) {
   return working ? `${working === 1 ? '1 agent is' : `${working} agents are`} working and would stop where ${working === 1 ? 'it is' : 'they are'}. \`yap quit --yes\` quits anyway` : null

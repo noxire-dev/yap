@@ -543,7 +543,7 @@ export class Tui {
     try {
       this.pid = (await this.api.send('POST', '/api/projects', { path: this.host.cwd })).id
     } catch (e: any) {
-      if (String(e?.message).includes('not inside a git repo')) this.offerInit(this.host.cwd)
+      if (e?.code === 'no_history') this.offerInit(this.host.cwd)
     }
     this.api.watch(
       () => void this.refresh(),
@@ -566,7 +566,7 @@ export class Tui {
   /** A plain directory: make it a repo, so the crew has a base to branch from. */
   private offerInit(path: string) {
     this.confirm = {
-      text: `${path} is not a git repo. Create one there so the crew can work?`,
+      text: `${path} has no git history. Start one there so the crew can work?`,
       done: async () => {
         this.pid = (await this.api.send('POST', '/api/projects', { path, init: true })).id
         this.sel = null
@@ -876,7 +876,7 @@ export class Tui {
             this.pid = (await this.api.send('POST', '/api/projects', { path })).id
             this.sel = null
           } catch (e: any) {
-            if (!String(e?.message).includes('not inside a git repo')) throw e
+            if (e?.code !== 'no_history') throw e
             this.offerInit(path)
           }
         })
