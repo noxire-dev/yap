@@ -92,6 +92,35 @@ const sign = (pass: string, at: number, method: string, path: string) => {
   }
 }
 
+// ---- The very first command: yap takes its port before it writes its token, so what is asked in between is asked again
+{
+  const home = mkdtempSync(join(tmpdir(), 'yap-first-'))
+  const answers: (() => Response)[] = [
+    () => (writeFileSync(join(home, 'token'), 'a token'), new Response('forbidden', { status: 403 })),
+    () => Response.json({ error: 'starting' }, { status: 503 }),
+  ]
+  const heard: string[] = []
+  const young: Bun.Server<undefined> = Bun.serve({
+    port: 0,
+    hostname: '127.0.0.1',
+    fetch: (q): Response => {
+      const { pathname } = new URL(q.url)
+      if (pathname.startsWith('/api/proof/')) return Response.json({ proof: proof('a token', young.port!, pathname.split('/').pop()!) })
+      heard.push(pathname)
+      if (pathname === '/api/state' && answers.length) return answers.shift()!()
+      return Response.json(pathname === '/api/state' ? { activity: {}, projects: [], tickets: [] } : {})
+    },
+  })
+  try {
+    const p = Bun.spawn([process.execPath, join(import.meta.dir, 'cli.ts'), 'stop'], { env: { ...process.env, YAP_HOME: home, YAP_PORT: String(young.port), YAP_AGENT: '' }, stdin: 'ignore', stdout: 'ignore', stderr: 'pipe', windowsHide: true })
+    assert.doesNotMatch(await new Response(p.stderr).text(), /refused|isn't yap/)
+    assert.deepEqual(heard.slice(0, 3), ['/api/state', '/api/state', '/api/state'])
+  } finally {
+    await young.stop(true)
+    rmSync(home, { recursive: true, force: true })
+  }
+}
+
 // ---- The page's files, and nothing beside them
 {
   assert.equal((await page('/app')).status, 200)

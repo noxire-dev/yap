@@ -120,10 +120,13 @@ class HttpClient implements Client {
 }
 
 const api = new HttpClient()
-const running = () =>
-  ask('/api/state', { signal: AbortSignal.timeout(500) }).then(
+const running = (): Promise<State | null> => {
+  const had = token()
+  return ask('/api/state', { signal: AbortSignal.timeout(500) }).then(
     async r => {
       if (r.ok) return r.json().catch(() => null) as Promise<State | null>
+      // A yap on its way up takes the port before it writes its token: what was asked in between is asked again.
+      if (r.status === 503 || (r.status === 403 && token() !== had)) return Bun.sleep(50).then(running)
       // 403 is a yap daemon whose token this client can't read; anything else on the port isn't yap.
       if (r.status === 403) throw new Error('the daemon refused the request: ~/.yap/token is missing or stale')
       throw new Error(`something that isn't yap answers on ${url}; set YAP_PORT`)
@@ -133,6 +136,7 @@ const running = () =>
       return null
     },
   )
+}
 
 async function daemon() {
   const s = await running()
