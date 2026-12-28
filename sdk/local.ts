@@ -44,7 +44,7 @@ export interface Message {
   /** The id of the message this answers. */
   re?: string
   /** `session`, `user` (a device paired through the relay), `local` (unverified: anything on the machine) or `yap` (the daemon itself). Missing from a daemon before it. */
-  origin?: 'session' | 'user' | 'local' | 'yap'
+  origin?: 'session' | 'user' | 'local' | 'yap' | 'friend'
   /** As the model reads it: `session @auth`, `the user`. */
   from: string
   /** The sending session's id, `''` for the user. */
@@ -207,6 +207,11 @@ export class YapLocal {
   /** Live sessions in the repo `cwd` sits in, this harness's and everyone else's. */
   sessions(cwd: string) {
     return this.call<Peer[]>('sessions', { cwd })
+  }
+
+  /** Sessions on friends' computers in the project shared with them. `say` reaches one by its `at`. */
+  away(cwd: string) {
+    return this.call<{ at: string; friend: string; id: string; name: string; doing: string; busy: boolean; files: string[] }[]>('away', { cwd })
   }
 
   /** The repo's board, newest first. */

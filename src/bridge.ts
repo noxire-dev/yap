@@ -289,7 +289,7 @@ const OFFER = 10 * 60_000
 /** Answers outlive a held start's day by an hour, so nothing sealed for later is still good once its answer is forgotten. */
 const KEEP = 25 * 60 * 60_000
 /** Calls that change nothing: asked again they are simply answered again. Any other verb is taken to change something. */
-const READS = new Set(['ping', 'watch', 'hello', 'projects', 'sessions', 'inbox', 'spawns', 'notes', 'chats', 'chat.read', 'chat.diff', 'chat.run.log'])
+const READS = new Set(['ping', 'watch', 'hello', 'projects', 'sessions', 'inbox', 'spawns', 'notes', 'chats', 'chat.read', 'chat.diff', 'chat.run.log', 'friend.hi', 'friend.state', 'friend.got', 'friend.bye'])
 
 const oops = (status: number, why: string) => Object.assign(new Error(why), { status })
 const ID = /^[\w-]{8,64}$/
@@ -355,10 +355,12 @@ export class Links {
       /** Where the pairing and the browsers' keys are kept. */
       file: { load(): string | null; save(text: string | null): void }
       store: Pick<Store, 'answer' | 'saveAnswer' | 'dropAnswers'>
-      /** What a verb does: `remote()`. */
-      answer: (verb: string, body: unknown) => Promise<unknown>
+      /** What a verb does: `remote()`. `from`: the browser that asks; none when yap looks for all that watch. */
+      answer: (verb: string, body: unknown, from: string) => Promise<unknown>
       /** Asks the person at this computer, and throws unless they say yes. */
       vouch: (question: string) => Promise<unknown>
+      /** What to ask them, where it is not a browser that comes in. */
+      question?: () => string
       /** This computer's name, as a person knows it. */
       name: string
       /** Hears of a thread that changed. Without it a watched thread is looked at once a second. */
@@ -471,7 +473,7 @@ export class Links {
     // The page is handed the link, so one that is not Rinai's is named, whoever chose it and whenever.
     const opens = page ?? this.paired?.page
     return [
-      'Let one more browser reach this computer? It can start agents in your projects and talk to them as you.',
+      this.o.question?.() ?? 'Let one more browser reach this computer? It can start agents in your projects and talk to them as you.',
       ...(relay === RINAI ? [] : [`It connects through ${relay}.`]),
       ...(opens ? [`The page that connects it: ${opens}`] : []),
     ].join('\n\n')
@@ -599,12 +601,19 @@ export class Links {
   private async call(s: Socket, m: any) {
     const id = m?.id
     if (typeof id !== 'string' || !ID.test(id) || typeof m.verb !== 'string') return
-    const a = m.verb === 'ping' ? { answer: {} } : m.verb === 'watch' ? this.watch(s, m.body) : READS.has(m.verb) ? await this.run(m.verb, m.body) : await this.once(s.id, id, m.verb, m.body)
+    const a = m.verb === 'ping' ? { answer: {} } : m.verb === 'watch' ? this.watch(s, m.body) : READS.has(m.verb) ? await this.run(m.verb, m.body, s.id) : await this.once(s.id, id, m.verb, m.body)
     await this.say(s, { id, ...a })
   }
 
-  private run(verb: string, body: unknown): Promise<Answered> {
-    return this.o.answer(verb, body).then(
+  /** Says something to a browser unasked. False when it isn't here. */
+  push(id: string, push: string, data: unknown) {
+    const s = [...this.sockets.values()].findLast(s => s.id === id && s.proven)
+    if (s) void this.say(s, { push, data })
+    return !!s
+  }
+
+  private run(verb: string, body: unknown, from = ''): Promise<Answered> {
+    return this.o.answer(verb, body, from).then(
       answer => ({ answer: answer ?? {} }),
       e => ({ error: String(e?.message ?? e), status: Number(e?.status) || 400 }),
     )
@@ -625,7 +634,7 @@ export class Links {
     } catch (e: any) {
       return Promise.resolve({ error: `yap could not write this down, so it did not do it: ${e?.message ?? e}`, status: 500 })
     }
-    const running = this.run(verb, body)
+    const running = this.run(verb, body, browser)
       .then(a => {
         try {
           store.saveAnswer(browser, id, this.now(), JSON.stringify(a))
@@ -869,6 +878,10 @@ export class Relays {
     const theirs = this.paired().filter(r => r.links.list().some(b => b.id === id))
     if (!theirs.length) throw oops(404, 'no such browser')
     for (const r of theirs) r.links.remove(id)
+  }
+
+  push(id: string, push: string, data: unknown) {
+    return this.all.some(r => r.links.push(id, push, data))
   }
 
   /** Leaves one relay, or all of them. False when one could not be told. */

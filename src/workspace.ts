@@ -337,6 +337,15 @@ export class LocalWorkspace implements Workspace {
     return (r.ok && r.log.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/)?.[1]) || null
   }
 
+  async first(repo: string) {
+    // One cut short has a first commit of its own, which nobody else's has.
+    if ((await this.git(repo, 'rev-parse', '--is-shallow-repository')).log.trim() === 'true') throw new Error('This copy has only part of the project\'s history. Run `git fetch --unshallow` in it, then try again.')
+    const r = await this.git(repo, 'rev-list', '--max-parents=0', 'HEAD')
+    const all = r.log.split(/\s+/).filter(l => /^[0-9a-f]{40,64}$/.test(l)).sort()
+    if (!r.ok || !all.length) throw new Error('This project has no git history yet, so it cannot be matched with a friend\'s copy.')
+    return all[0]
+  }
+
   gateHint(repo: string) {
     const has = (f: string) => existsSync(join(repo, f))
     if (has('pyproject.toml') || has('pytest.ini')) return 'python -m pytest'

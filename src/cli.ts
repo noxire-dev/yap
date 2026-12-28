@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import type { Connection } from './bridge'
+import type { FriendView } from './friends'
 import './clean' // first: what the others read is right after it
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -52,6 +53,13 @@ yap tray             put yap's icon by the clock (Windows). It starts yap, and b
 yap quit [--yes]     end yap and its icon; --yes also while agents are working
 yap unpair [<relay>|<id>]  disconnect everything, or one relay, or the browser with that id, and forget the keys
 yap bridge           the relays this machine is connected to, and the browsers on each
+yap invite [--name <you>]  invite a friend to this repo's project: your agents and theirs in it see and message each other.
+                    Prints an invite that works once, for ten minutes; your screen asks first
+yap join <invite> [--name <you>]  take a friend's invite
+yap friends [remove <friend>]  who you are connected to and what you share; an agent reaches theirs with
+                    yap say '@<friend>/<session>' <text>
+yap share <friend>  share this repo's project with a friend you have. They share it too before agents see each other
+yap unshare <friend>  stop sharing it
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
                     takes the note it supersedes down in the same step, -d <id> takes one down
 yap notes           this repo's board
@@ -545,8 +553,10 @@ try {
     await daemon()
     const r = await api.send('POST', '/api/say', { from: me, cwd: target(), to, text: rest.join(' '), kind, re, repo })
     if (kind) console.log(`${kind} ${r.id.slice(0, 8)}: a reply with \`--re ${r.id.slice(0, 8)}\` takes it off your list`)
+    const abroad = r.to.length && r.to.every((id: string) => id.includes('/'))
     const asleep = r.to.filter((id: string) => !r.woke.includes(id))
-    if (r.to[0] === '@user') console.log("left in the user's inbox: `yap inbox` here, and the web through the relay")
+    if (abroad) console.log(`delivered to ${r.to.join(', ')}, on your friend's computer`)
+    else if (r.to[0] === '@user') console.log("left in the user's inbox: `yap inbox` here, and the web through the relay")
     else console.log([r.woke.length && `${r.woke.join(', ')} was idle and is reading it now`, asleep.length && `left for ${asleep.join(', ')}: they read it on their next tool call or prompt`].filter(Boolean).join('; '))
   } else if (cmd === 'doing') {
     if (!me) throw new Error('yap doing is for an agent session: run it from inside one')
@@ -604,6 +614,48 @@ try {
         `Keep it to yourself: whoever uses it can start agents in your registered projects and message their sessions. \`yap bridge\` lists your browsers and \`yap unpair\` takes them all back.` +
         (atLogin ? '\nyap now starts when you log in; `yap startup off` stops that.' : ''),
     )
+  } else if (cmd === 'invite' || cmd === 'join') {
+    const at = rest.indexOf('--name')
+    const name = at >= 0 ? rest.splice(at, 2)[1] : undefined
+    if (cmd === 'join' && !rest[0]) throw new Error('yap join <invite>: the text your friend sent you, which starts with yap-friend.')
+    const p = cmd === 'invite' ? await here() : (await daemon(), null)
+    const waits = setTimeout(() => console.error('yap asks on your screen first. Answer there, within two minutes.'), 1500)
+    try {
+      if (p) {
+        const { invite } = await api.send('POST', '/api/friends/invite', { project: p.id, me: name })
+        console.log(`Send this to your friend. It works once, for ten minutes, and lets their agents and yours talk in ${p.name}:\n\n  yap join ${invite}\n\nIn yap's window: Connect a friend, then I have an invite. Whoever uses it first is let in, so send it to them only.`)
+      } else {
+        const r = await api.send('POST', '/api/friends/join', { invite: rest[0], me: name })
+        console.log(r.here ? `connected with ${r.name}: agents in ${r.project} on both computers see each other now` : `connected with ${r.name}. You have no copy of ${r.project} in yap yet: clone it, run \`yap init\` in it, then \`yap share ${r.name}\``)
+      }
+    } finally {
+      clearTimeout(waits)
+    }
+  } else if (cmd === 'friends' || cmd === 'share' || cmd === 'unshare') {
+    await daemon()
+    const { friends } = await api.get<{ friends: FriendView[] }>('/api/friends')
+    const who = (n = '') => {
+      const f = friends.find(f => [f.slug, f.name.toLowerCase()].includes(n.replace(/^@/, '').toLowerCase()))
+      if (!f) throw new Error(`no friend ${n || 'named'}; \`yap friends\` lists them`)
+      return f
+    }
+    if (cmd !== 'friends') {
+      const f = who(rest.join(' '))
+      const p = await here()
+      await api.send('POST', `/api/friends/${f.id}/share`, { project: p.id, on: cmd === 'share' })
+      console.log(cmd === 'share' ? `${p.name} is shared with ${f.name}. Agents see each other once ${f.name} shares it too` : `${p.name} is no longer shared with ${f.name}`)
+    } else if (rest[0] === 'remove') {
+      const f = who(rest.slice(1).join(' '))
+      await api.send('DELETE', `/api/friends/${f.id}`)
+      console.log(`${f.name} is no longer connected`)
+    } else {
+      const show = (f: FriendView) => [
+        `@${f.slug}  ${f.name}: ${f.ended ? 'ended it' : f.on ? 'here' : 'not connected right now'}`,
+        ...f.projects.map(p => `          ${p.name}: ${p.mine && p.theirs ? 'shared' : p.mine ? 'you share it, they do not yet' : p.id ? 'they share it, you do not yet' : 'they share it, and there is no copy of it in your yap'}`),
+        ...f.sessions.map(s => `          @${f.slug}/${s.name}${s.busy ? ', working' : ''}${s.doing ? `: ${s.doing}` : ''}`),
+      ].join('\n')
+      console.log(friends.length ? friends.map(show).join('\n') : 'no friends yet. `yap invite` in a project makes an invite, `yap join` takes one')
+    }
   } else if (cmd === 'startup') {
     const l = login()
     if (!l) throw new Error('only on Windows for now; elsewhere, run `yap start` from your own login script')

@@ -32,7 +32,7 @@ svg{display:block;flex:none}
 
 #app{height:100%}
 /* In a browser tab, or made wide, it stays the panel it is. */
-.panel{height:100%;max-width:480px;margin:0 auto;display:flex;flex-direction:column}
+.panel{height:100%;max-width:440px;margin:0 auto;display:flex;flex-direction:column}
 .top{flex:none;height:76px;padding:0 18px 0 var(--pad);display:flex;align-items:center;gap:12px}
 .top .mark{width:40px;height:40px;fill:var(--bright);margin:0 auto 0 -5px;transition:fill .35s ease-out}.mark .word{fill:var(--ask)}
 .asked .top .mark,.asked .mark .word{fill:var(--ink)}
@@ -49,9 +49,16 @@ svg{display:block;flex:none}
 .asked .btn{background:#0000001A;color:var(--ink)}.asked .btn:hover{background:#0000002B}.asked .btn.main{background:var(--ink);color:var(--cream)}.asked .btn.main:hover{background:#463104}
 .acts{display:flex;flex-wrap:wrap;gap:8px}.acts .end{margin-left:auto}
 
-.quiet{flex:1;min-height:0;padding:0 var(--pad) var(--pad);display:flex;flex-direction:column;justify-content:flex-end;animation:in .25s ease-out;overflow-y:auto}
+.quiet{flex:1;min-height:0;padding:0 var(--pad) var(--pad);display:flex;flex-direction:column;animation:in .25s ease-out;overflow-y:auto}.quiet>*{flex:none}
 .quiet h1{font-size:36px;line-height:40px;letter-spacing:-.035em;font-weight:650;color:var(--bright);text-wrap:balance}
-.quiet p{margin:10px 0 24px;font-size:17px;line-height:26px;color:var(--text-2);text-wrap:pretty;min-height:52px}
+.quiet h1{margin-top:12px}.quiet>p{margin:8px 0 24px;font-size:17px;line-height:26px;color:var(--text-2);text-wrap:pretty}
+.people{gap:8px}.quiet .latest{margin-top:28px;gap:14px}.split{display:flex;align-items:baseline;justify-content:space-between}.split .more{margin:0}
+.quiet .said{gap:16px}.quiet .clip{-webkit-line-clamp:2}
+.dot.rest{box-shadow:inset 0 0 0 2px var(--edge)}
+.row.plus{gap:8px}.row.plus .glyph{margin-left:-4px}
+.row.plus{grid-template-columns:auto minmax(0,1fr);background:none;box-shadow:inset 0 0 0 1px var(--rule);min-height:52px}.row.plus:hover{background:var(--up)}
+select{width:100%;height:44px;padding:0 10px;border:0;border-radius:10px;background:var(--deep);box-shadow:inset 0 0 0 1px var(--edge);color:var(--bright);font:inherit}
+textarea.paste{height:104px;background:var(--deep);box-shadow:inset 0 0 0 1px var(--edge);color:var(--bright);overflow-wrap:anywhere}textarea.paste::placeholder{color:#8FB3AB}textarea.paste:focus{outline-color:var(--bright)}
 @keyframes in{from{opacity:0}}
 
 .ask{flex:1;min-height:0;padding:0 var(--pad) var(--pad);display:flex;flex-direction:column;gap:12px;animation:in .25s ease-out}
@@ -89,7 +96,7 @@ input::placeholder{color:#8FB3AB}input:focus{outline:2px solid var(--bright);out
 .write{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}.add{display:grid;gap:12px}.add .hint{overflow-wrap:anywhere}
 .wrong{font-size:15px;line-height:21px;color:var(--fail);font-weight:550;overflow-wrap:anywhere}
 .strip{padding:14px 16px;border-radius:12px;background:var(--deep)}.strip b{color:var(--ask);font-weight:650}
-.code{display:block;padding:14px 16px;border-radius:12px;background:var(--deep);font:15px/23px var(--mono);letter-spacing:-.02em;color:var(--bright);overflow-wrap:anywhere;user-select:all}
+.code{display:block;padding:14px 16px;border-radius:12px;background:var(--deep);font:15px/23px var(--mono);letter-spacing:-.02em;color:var(--bright);overflow-wrap:anywhere;user-select:all}.code.one{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 .said{list-style:none;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
 .meta{display:flex;gap:12px;font-size:14px;line-height:20px;color:var(--text-2)}.meta b{font-weight:650;color:#FFC75E}.when{margin-left:auto;flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

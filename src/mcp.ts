@@ -22,7 +22,7 @@ const TOOLS = [
   {
     name: 'yap_say',
     description:
-      'Message another agent session in this repo (`to`: its name or id, without @) or all of them, or the person with `to` "user" (it waits in their inbox, on the web too). `repo` reaches another repo\'s sessions instead, by its directory\'s name. An idle session wakes to read it. `kind` "question" or "blocker" keeps it on your list until someone replies with `re` set to its id; answer one sent to you the same way.',
+      'Message another agent session in this repo (`to`: its name or id, without @; sam/auth for one on a friend\'s computer) or all of them, or the person with `to` "user" (it waits in their inbox, on the web too). `repo` reaches another repo\'s sessions instead, by its directory\'s name. An idle session wakes to read it. `kind` "question" or "blocker" keeps it on your list until someone replies with `re` set to its id; answer one sent to you the same way.',
     inputSchema: { type: 'object', properties: { text: s, to: s, kind: { type: 'string', enum: ['question', 'blocker'] }, re: s, repo: s }, required: ['text'] },
   },
   {
@@ -59,6 +59,7 @@ const tools = (text: string) =>
   text
     .replace(/`yap say --re (\S+) <text>`/g, 'yap_say with re "$1"')
     .replace(/`yap say '?@<session>'? <text>`( or `yap say <text>` for all of them)?/g, 'yap_say')
+    .replace(/`yap say '?@<friend>[^`]*`/g, 'yap_say to "<friend>/<session>"')
     .replace(/`yap say '?@[^`]*`/g, 'yap_say')
     .replace(/`yap note <text>`/g, 'yap_note')
     .replace(/`yap say --question '?@user'? <text>`/g, 'yap_say to "user" with kind "question"')
@@ -88,6 +89,7 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
     const all = await yap.sessions(me.cwd)
     const peers = all.filter(p => p.id !== me.id)
     const claims = await yap.claims(me.cwd)
+    const away = await yap.away(me.cwd).catch(() => [])
     const open = (p: (typeof all)[number]) => [
       ...claims.filter(c => c.session === p.id).map(c => `  claimed ${c.path} (${c.id}): ${c.why}`),
       ...(p.unanswered ?? []).map(q => `  unanswered ${q.kind} ${q.id.slice(0, 8)} to ${q.to.join(', ')}: ${q.text}`),
@@ -99,7 +101,7 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
         ...open(p),
       ].join('\n')
     const mine = open(all.find(p => p.id === me.id) ?? ({} as (typeof all)[number]))
-    return [peers.length ? peers.map(line).join('\n') : 'no other session in this repo', mine.length && `yours:\n${mine.join('\n')}`].filter(Boolean).join('\n')
+    return [peers.length ? peers.map(line).join('\n') : 'no other session in this repo', ...away.map(p => `@${p.at} on ${p.friend}'s computer, another person's${p.files.length ? `, edited ${p.files.join(', ')}` : ''}${p.doing ? `, doing ${p.doing}` : ''}`), mine.length && `yours:\n${mine.join('\n')}`].filter(Boolean).join('\n')
   }
   if (name === 'yap_say') {
     const kind = a.kind === 'question' || a.kind === 'blocker' ? a.kind : undefined

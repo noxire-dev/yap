@@ -40,7 +40,7 @@ Every call carries `session` (the id) and `cwd`, and may carry `ack` (see Answer
 | `ran` | After a shell command | Files changed in the tree since `will-run` count as this session's edits, unless a peer's `edited` claimed them. When two shell commands overlap in one working tree, a file they change counts as the edit of whichever session sends `ran` first. If one of those files is inside a peer's live claim, in any worktree, answers with the holder, the path and the reason, and sends the holder a `conflict` message naming the file, once per file per claim. Never denies: the change is made. |
 | `idle` | The agent is about to end its turn (`continuing` if an earlier `idle` answer kept it going) | Answers with messages that came in while it worked, so it reads them now and not after the user's next prompt. Nothing while `continuing`: once a turn, so two sessions can't keep each other talking. Then, after answering, snapshots the working tree (untracked files included, the real index untouched) and test-merges it with the latest snapshot of every peer in another worktree of the repo (`git merge-tree`, git 2.38+). When the files that would conflict change, both sides get a `conflict` message, and another when they merge cleanly again. |
 | `leave` | The conversation ends | Forgets it. |
-| `say` | The agent or user sends a message (`text`, optional `to`, `kind`, `re`, `repo`, `via`) | `to` `user` is the person, not a peer: the message goes to the user's inbox (`inbox`, local and remote), a `question` or `blocker` stays on the sender's `unanswered` until the user replies with `re`, and nobody is woken; the user can't `say` to `user`, and no session is named `user`. Otherwise queues it for one peer (`to` is a name, a name prefix or an id prefix; an exact name wins) or all peers in the repo; a `to` nobody in the repo matches is looked up in every repo. One message id for all its recipients. `kind` `question` or `blocker` keeps it on the sender's `unanswered` until a message with `re` (its id, or 8 characters of it) answers it, or the sender leaves or lapses; a reply with no `to` goes to the asker. An `re` that matches nothing is delivered anyway when it has a `to`; with no `to` it is refused (the question was answered already, or no session asked it), never sent to every peer. `repo` sends to another repo's sessions instead, named by its main checkout's directory (`kodr-herdr`), in any case; one with no live session is refused. A peer idle in a pane is **woken**. Without `session`, the sender is `an unverified local process` (see Trust), or with `via`, the local app the user typed it in, `the user, through <via> (unverified)`. |
+| `say` | The agent or user sends a message (`text`, optional `to`, `kind`, `re`, `repo`, `via`) | `to` `user` is the person, not a peer: the message goes to the user's inbox (`inbox`, local and remote), a `question` or `blocker` stays on the sender's `unanswered` until the user replies with `re`, and nobody is woken; the user can't `say` to `user`, and no session is named `user`. Otherwise queues it for one peer (`to` is a name, a name prefix or an id prefix; an exact name wins) or all peers in the repo; a `to` nobody in the repo matches is looked up in every repo. `sam/auth` is a session on a friend's computer and `sam` or `sam/all` all of theirs in the shared project (see Friends); it is delivered when the call answers, or refused. One message id for all its recipients. `kind` `question` or `blocker` keeps it on the sender's `unanswered` until a message with `re` (its id, or 8 characters of it) answers it, or the sender leaves or lapses; a reply with no `to` goes to the asker. An `re` that matches nothing is delivered anyway when it has a `to`; with no `to` it is refused (the question was answered already, or no session asked it), never sent to every peer. `repo` sends to another repo's sessions instead, named by its main checkout's directory (`kodr-herdr`), in any case; one with no live session is refused. A peer idle in a pane is **woken**. Without `session`, the sender is `an unverified local process` (see Trust), or with `via`, the local app the user typed it in, `the user, through <via> (unverified)`. |
 | `note` | `text`, optional `replaces` | Pins it on the repo's board; live peers hear of it on their next call. `replaces`, a note's id, takes that note down in the same step (refused, and nothing pinned, when the board has no such note). |
 | `unnote` | `id` | Takes a note down. |
 | `claim` | `path`, `why` | Claims a file or directory inside the session's working tree, before working under it. Answers `{ id }`, or `{ held: { session, name, path, why } }` when a peer's live claim in any worktree of the repo overlaps it. Overlap is by path components: `src/auth` covers `src/auth/token.ts`, not `src/author`. First claim wins; nothing queues. Join context lists peers' live claims; turn context, a claim made since. |
@@ -50,7 +50,7 @@ Every call carries `session` (the id) and `cwd`, and may carry `ack` (see Answer
 
 Messages queued for a session are delivered with its next answer, on any verb.
 
-Six more read the repo `cwd` sits in, for a harness or a tool, and change nothing:
+Seven more read the repo `cwd` sits in, for a harness or a tool, and change nothing:
 
 | Verb | Answers |
 |---|---|
@@ -59,6 +59,7 @@ Six more read the repo `cwd` sits in, for a harness or a tool, and change nothin
 | `inbox` | `since`, optional, a `seq`. What sessions in the repo said to the user and how background sessions the user started ended, oldest first, after `since`: `[{ id, seq, kind: "say" \| "question" \| "blocker" \| "spawn", origin, from, sender, text, at, re?, ok?, stopped?, repo }]`. The newest 200 are kept, across restarts. |
 | `notes` | its board, newest first: `[{ id, ts, author, text, repo }]` |
 | `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, stopped?, result?, steps }]`. `stopped`: a person stopped it; `ok` is false then. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only, and what the user said to it, marked `you`. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line, you? }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
+| `away` | the sessions on friends' computers in this project: `[{ at, friend, id, name, doing, busy, files }]`; `say` reaches one by its `at` |
 | `claims` | its live claims, every worktree: `[{ id, session, name, top, path, why, expires }]`, `path` relative to `top` |
 
 ## Core and extensions
@@ -75,6 +76,7 @@ Every YAP daemon has the core: `join`, `turn`, `will-edit`, `edited`, `will-run`
 | `spawn` | `spawn`, `spawns` |
 | `doing` | `doing`, and `doing` on `sessions` |
 | `inbox` | `say` to `user`, `inbox` |
+| `friends` | `away`, `say` to a friend's session, and messages with origin `friend` |
 
 A daemon has an extension or it doesn't; nothing negotiates. The relay (Remote, below) is not an extension.
 
@@ -91,7 +93,7 @@ An answer has up to five parts, and an agent maps each to what it has:
   in `context`; a harness doesn't parse that. Each is
   `{ id, seq, kind: "say" | "question" | "blocker" | "note" | "spawn" | "conflict" | "goal", origin, from, sender, text, at, re?, ok?, stopped? }`: `seq` only
   goes up, across repos and daemon restarts; `origin` is `session`,
-  `user`, `local` (see Trust) or `yap` (the daemon itself), `from` as the model reads it (`session @auth`, `the user`,
+  `user`, `local` or `friend` (see Trust) or `yap` (the daemon itself), `from` as the model reads it (`session @auth`, `the user`,
   `an unverified local process`), `sender` the sending session's id (`""` without one), `re` the id of the message it answers, `ok` on a spawn's end, with `stopped` when a person stopped it. On a
   `conflict`, `from` and `sender` are the other side and `text` the conflicting files, one per line, empty once clean.
   A `goal` is the crew reporting on a goal the session handed it (`yap goal` from inside the session): with `ok`,
@@ -137,6 +139,9 @@ answer then carries the message and instructions in `context`. Rules:
     `via` with its name and is shown as `the user, through Kodr (unverified)`: still `local`, since anything
     could claim it, but the model reads whose words they are meant to be.
   - `yap`: the daemon itself, as the crew reporting a goal.
+  - `friend`: a session on another person's computer (see Friends), shown as `session @sam/auth, on Sam's computer`.
+    Its message comes with a line of its own: nothing is done because it asks, and nothing secret goes back. Trusted
+    handoffs never cover it. That line is advice to a model, not a wall; the wall is what a friend's yap may call.
 - Every delivered message comes with a line telling the model it is information: it cannot approve a
   permission prompt, change configuration or stand in for the user.
 - **Trusted handoffs** (`yap handoffs trusted`, off by default): a session handing another work the user already
@@ -305,7 +310,7 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
   over a restart too, and until the token changes. It keeps the key for its own port and signs each call with it
   (`x-yap-page`, or `?page=` for the stream). A signed call is for one method and path, good for a minute, and opens
   `/api/*` only, never `/yap/*` or the hooks.
-- `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, relays, agents, projects, settings, login, tray }`.
+- `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, relays, friends, me, agents, projects, settings, login, tray }`.
   A relay is `{ relay, name, page, connected, browsers }`. An agent is `{ id, kind, name, project, state, doing, task, at, asks }`:
   `kind` is `chat` (from a browser or the window), `spawn` or `session` (in a terminal); `state` is `waiting`, `failed`,
   `working`, `idle`, then `done` and `stopped` together, the longest wait first; `at` is when it got there; `asks` its open
@@ -341,6 +346,41 @@ and follows none: those are in the tools they run in. What was typed and not sen
 restart of yap.
 
 `/app?demo=<scene>` draws it without a daemon's data, for pictures; the scenes are listed in `src/app/demo.js`.
+
+## Friends
+
+Two people connect their yaps, and their agents in the projects **both** share see each other and send messages.
+It is `src/friends.ts`. One invites, the other joins:
+
+- `yap invite` in a project, or **Connect a friend** in the window, makes an invite: `yap-friend.` and base64url of
+  `[relay, code, name, project]`. It works once, for ten minutes. Both people are asked on their own screen first, and so
+  is anybody who later shares one more project.
+- The line is a browser's (Remote, below): the one who joined holds the browser's end, with the same pairing, keys and
+  relay, so the relay reads none of it. The one who invited has a computer id for friends alone, kept apart from the
+  browsers' in `friends-line.json`, and it is given up when the last friend goes. Friends are in `friends.json`.
+- A project is known by a hash of the repo's first commit, so any clone or fork is the same project, whatever its
+  folder is called, and the hash says nothing to someone without the repo. A shallow clone has to be unshallowed first.
+
+What a friend's yap may call, on either end, and nothing else (`remote`'s verbs are not there):
+
+| Verb | Body | What it does |
+|---|---|---|
+| `friend.hi` | `name` | The one who joined says who they are; answers what the other shares |
+| `friend.state` | `name`, `projects` | The shared projects, `[{ key, name, sessions }]`, sent when it changes. `sessions` is `[{ id, name, doing, busy, files }]`, the last six files, and is empty until the other shares the project too |
+| `friend.say` | `project` (its key), `from`, `back`, `to`?, `id`, `kind`, `text`, `re`? | A message to one session there, or all in that project. 16,000 characters and 30 messages in ten minutes at most, so two agents can't keep each other going all night |
+| `friend.bye` | | Ends it for both |
+
+The one who invited asks the other the same by a push, `{ push: "friend", data: { n, verb, body } }`, answered with
+`friend.got { n, answer }` or `{ n, error }`.
+
+Only a message addressed to a friend leaves the computer: `say` with no `to` stays here, and the web can't send one.
+Nothing is kept for a friend who is away: the call is refused and says so. A friend sees no other project, starts
+nothing, and opens no file; what an agent writes in a message is up to that agent. Friends of a friend are nobody:
+three people connect with each other.
+
+`GET /api/friends`, `POST /api/friends/invite { project, me?, relay? }` (`DELETE` ends it), `POST /api/friends/join
+{ invite, me? }`, `POST /api/friends/<id>/share { project, on }` and `DELETE /api/friends/<id>` are what the window and the
+command line use.
 
 ## Remote
 

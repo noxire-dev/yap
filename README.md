@@ -82,6 +82,8 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`). |
 | `yap pair [<relay> [<page>]]` / `yap unpair [<relay>\|<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default, and as many relays at once as you like), take that back for everything, one relay or one browser, or list them. |
+| `yap invite` / `yap join <invite>` | Connect with a friend's yap, so your agents and theirs in a project you both share see and message each other (see Friends). |
+| `yap friends` / `yap share <friend>` / `yap unshare <friend>` | Who you are connected to, and which projects they get. `yap friends remove <friend>` ends it. |
 | `yap startup [on\|off]` | Whether yap starts when you log in (Windows). `yap pair` turns it on. |
 | `yap app [<agent>\|settings]` | yap's window: small, and for one thing. It says that nobody needs you, or shows one agent's question to answer. Behind it: what the agents said to each other, the apps you are connected to, your projects and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
 | `yap tray` / `yap quit` | yap's icon by the clock (Windows): it starts yap, brings it back when it stops, and says when an agent needs you. Quit ends both; it takes `--yes` while agents are working. |
@@ -96,6 +98,21 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 State lives in `~/.yap` (`YAP_HOME`): the database, worktrees, and `daemon.log`. The daemon listens on
 `127.0.0.1:4170` (`YAP_PORT`). A daemon running older code than the `yap` you launch is restarted (see Parallel sessions), unless an
 agent is mid-ticket or a spawn is running.
+
+## Friends
+
+Working on one project with somebody else? Connect your yaps, and your agents can ask theirs things directly.
+
+```sh
+yap invite                                 # in the project: prints an invite, good once, for ten minutes
+yap join yap-friend.WyJo…                  # your friend, on their computer
+yap say '@sam/auth' "are you still in session.ts?"
+```
+
+Or **Connect a friend** in yap's window. Agents see each other only in projects you both share, matched by git history,
+so your folders can be called anything. A friend's agents can send messages and nothing more: they can't start your
+agents, open your files or see other projects. Your agents are told that a friend's word is never your go. It all goes
+through a relay that can't read it (Rinai's by default).
 
 ## Parallel sessions
 

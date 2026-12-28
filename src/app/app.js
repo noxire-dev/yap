@@ -10,10 +10,10 @@ const root = document.getElementById('app')
 
 /**
  * `at`: 'home' (nobody needs you, or one question), 'said', 'settings', and under it 'relay' (`relay`: which), 'connect',
- * 'code', 'projects', 'project' (`project`: which). `data`: /api/app's answer, the last one there was. `line`: 'loading' |
+ * 'code', 'projects', 'project' (`project`: which), 'friend' (`friend`: which), 'meet' (invite one or join one). `data`: /api/app's answer, the last one there was. `line`: 'loading' |
  * 'on' | 'off' (yap has stopped) | 'out' (not signed in). `q`: the question that is up; it stays until it is answered.
  */
-const s = { data: null, line: 'loading', at: 'home', q: null, sent: 0, said: null, whole: new Set(), relay: null, project: null, offer: null, form: {}, adding: null, toast: null, sure: null, box: false, busy: new Set(), edits: {} }
+const s = { data: null, line: 'loading', at: 'home', q: null, sent: 0, said: null, whole: new Set(), relay: null, project: null, friend: null, invite: null, meet: 'invite', offer: null, form: {}, adding: null, toast: null, sure: null, box: false, busy: new Set(), edits: {} }
 /** What was typed and not sent, so looking elsewhere loses nothing. */
 const drafts = new Map()
 
@@ -96,7 +96,15 @@ async function refresh() {
       if (s.at === 'code') go('relay', { relay: o.relay })
       say(`${fresh.name} is connected.`)
     }
-    if (s.at === 'said') s.said = await call('GET', 'said')
+    const i = s.invite
+    if (i?.text && began && s.data.startedAt !== began) s.invite = null
+    const met = i?.text && s.data.friends.find(f => !i.had.includes(f.id))
+    if (met) {
+      s.invite = null
+      if (s.at === 'meet') go('friend', { friend: met.id })
+      say(`${met.name} is connected.`)
+    }
+    if (['said', 'home'].includes(s.at)) s.said = await call('GET', 'said')
   } catch {
     if (s.line === 'loading') s.line = 'off'
   } finally {
@@ -135,18 +143,18 @@ function back() {
 
 const relay = url => s.data?.relays.find(r => r.relay === url)
 /** Where Back leads. */
-const UP = { said: 'home', settings: 'home', relay: 'settings', connect: 'settings', code: 'settings', projects: 'settings', project: 'projects' }
+const UP = { said: 'home', settings: 'home', relay: 'settings', connect: 'settings', code: 'settings', projects: 'settings', project: 'projects', friend: 'home', meet: 'home' }
 
 function go(at, more = {}) {
   // A word is about where it was said: it doesn't follow the person elsewhere.
   if (!away) s.toast = null
   Object.assign(s, { at, sure: null, adding: null }, more)
   // The address carries the place, replaced and never added to: a window with one page in its past may close itself.
-  const what = at === 'relay' ? s.relay : at === 'project' ? s.project : ''
+  const what = at === 'relay' ? s.relay : at === 'project' ? s.project : at === 'friend' ? s.friend : ''
   history.replaceState(null, '', `${location.pathname}${location.search}#${at}${what ? `/${encodeURIComponent(what)}` : ''}`)
   draw()
   root.querySelector('.scroll')?.scrollTo(0, 0)
-  if (at === 'said') refresh()
+  if (at === 'said' || (at === 'home' && !s.said)) refresh()
 }
 function up() {
   if (s.at === 'code') return drop()
@@ -203,7 +211,7 @@ const page = (title, ...kids) => [
   h('div', { class: 'scroll', key: s.at }, kids),
 ]
 const row = (label, hint, on, o = {}) =>
-  h('button', { type: 'button', class: 'row', onclick: on, key: o.key ?? label }, o.dot !== undefined && h('i', { class: `dot ${o.dot ? 'on' : ''}` }), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, label), h('div', { class: 'hint cut' }, hint)), glyph('go'))
+  h('button', { type: 'button', class: 'row', onclick: on, key: o.key ?? label }, o.dot !== undefined && h('i', { class: `dot ${o.dot ? 'on' : o.rest ? 'rest' : ''}` }), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, label), h('div', { class: 'hint cut' }, hint)), glyph('go'))
 const part = (title, ...kids) => h('section', { key: title }, h('h2', null, title), kids)
 
 // ---- Home: nobody needs you, or one question
@@ -229,7 +237,130 @@ function quiet() {
   return h('div', { class: 'quiet', key: 'quiet' },
     h('h1', { tabindex: -1 }, now() - s.sent < 6000 ? 'Answer sent.' : 'Nobody needs you.'),
     h('p', null, at.length ? `${many(at.length, 'agent is', 'agents are')} working in ${listed(where)}.` : agents.length ? 'No agent is working right now.' : 'Open Claude Code, Codex or Cursor as you always do. yap hears them by itself.'),
-    h('div', null, button('What they said', () => go('said'))))
+    h('section', { class: 'people', key: 'people' }, friendRows(),
+      h('button', { type: 'button', class: 'row plus', onclick: () => meet(), key: 'meet' }, glyph('add'), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, s.data.friends.length ? 'Connect another friend' : 'Connect a friend'), !s.data.friends.length && h('div', { class: 'hint cut' }, 'Your agents and theirs, on one project')))),
+    s.said?.length > 0 && h('section', { class: 'latest', key: 'latest' },
+      h('div', { class: 'split' }, h('h2', null, 'What they said'), h('button', { type: 'button', class: 'more', onclick: () => go('said') }, 'See all')),
+      h('ol', { class: 'said' }, s.said.slice(0, 3).map(m => h('li', { key: `${m.at} ${m.from} ${m.to}` }, talk(m), h('p', { class: 'clip' }, bare(m.text.trim().split('\n')[0])))))))
+}
+
+// ---- Friends
+
+const friend = id => s.data?.friends.find(f => f.id === id)
+const both = f => f.projects.filter(p => p.mine && p.theirs)
+function friendly(f) {
+  if (f.ended) return 'Ended the connection'
+  if (!f.on) return 'Not here right now'
+  if (!f.projects.some(p => p.mine || p.theirs)) return 'Connected, no project shared yet'
+  if (!both(f).length) return f.projects.some(p => p.theirs) ? `Shares ${listed(f.projects.filter(p => p.theirs).map(p => p.name))} with you` : 'Has not shared it back yet'
+  return f.sessions.length ? `${many(f.sessions.length, 'agent')} in ${listed([...new Set(f.sessions.map(x => x.project))])}` : `Here, no agent open in ${listed(both(f).map(p => p.name))}`
+}
+const friendRows = () => s.data.friends.map(f => row(f.name, friendly(f), () => go('friend', { friend: f.id }), { dot: f.on, rest: !f.ended, key: f.id }))
+
+function meet(which = 'invite') {
+  s.form = { me: s.data.me, share: s.form.share ?? s.data.projects[0]?.id }
+  go('meet', { meet: which })
+}
+
+function meetPage() {
+  const i = s.invite
+  if (i && !i.text) return page('Connect a friend', strip('Answer on your screen.', 'yap asks there before anybody gets in. No answer in two minutes is a no.'), h('div', { class: 'acts', key: 'acts' }, button('Cancel', uninvite)))
+  if (i) return invitePage(i)
+  const { projects } = s.data
+  const joining = s.meet === 'join'
+  const chosen = projects.find(p => p.id === Number(s.form.share)) ?? projects[0]
+  const ask = async (name, fn) => {
+    s.form.error = ''
+    if (!s.form.me?.trim()) return (s.form.error = 'Type your name, so your friend knows who it is.'), draw()
+    if (s.busy.has(name)) return
+    s.busy.add(name)
+    draw()
+    try {
+      await fn()
+    } catch (e) {
+      if (e.code === 'declined') say('Not connected.')
+      else s.form.error = e.message
+    } finally {
+      s.busy.delete(name)
+      draw()
+    }
+  }
+  const invite = () => chosen && ask('invite', async () => {
+    const mine = (s.invite = { project: chosen.name, had: s.data.friends.map(f => f.id) })
+    draw()
+    try {
+      const { invite, until } = await call('POST', 'friends/invite', { project: chosen.id, me: s.form.me })
+      if (s.invite === mine) Object.assign(mine, { text: invite, until }), tick()
+    } catch (e) {
+      if (s.invite !== mine) return
+      s.invite = null
+      throw e
+    }
+  })
+  const join = () => ask('join', async () => {
+    if (!s.form.invite?.trim()) throw new Error('Paste the invite your friend sent you.')
+    const f = await call('POST', 'friends/join', { invite: s.form.invite, me: s.form.me })
+    s.form = {}
+    await refresh()
+    go('friend', { friend: f.id })
+    say(`${f.name} is connected.`)
+  })
+  const wait = s.busy.has('join')
+  return page('Connect a friend',
+    choice('How', [['invite', 'Invite a friend'], ['join', 'I have an invite']], s.meet, v => ((s.meet = v), (s.form.error = ''), draw()), wait),
+    joining
+      ? h('div', { class: 'field', key: 'invite' }, h('label', { for: 'f-invite' }, 'Their invite'), h('textarea', { id: 'f-invite', class: 'paste mono', spellcheck: 'false', readonly: wait, value: s.form.invite ?? '', placeholder: 'yap-friend.…', oninput: e => (s.form.invite = e.target.value) }))
+      : projects.length
+        ? h('div', { class: 'field', key: 'share' }, h('label', { for: 'f-share' }, 'Project to share'), h('select', { id: 'f-share', onchange: e => ((s.form.share = e.target.value), draw()) }, projects.map(p => h('option', { value: p.id, selected: p.id === chosen.id }, p.name))), h('div', { class: 'hint' }, 'Your friend needs a clone or a fork of it.'))
+        : h('div', { class: 'acts', key: 'none' }, button('Add a project first', () => go('projects'), { cls: 'main' })),
+    field('me', 'Your name', 'What your friend and their agents see.', 'Sam', { enter: joining ? join : invite }),
+    s.form.error && h('p', { class: 'wrong', role: 'alert', key: 'wrong' }, s.form.error),
+    wait && strip('Answer on your screen.', 'yap asks there before it connects.'),
+    (joining || projects.length > 0) && h('div', { class: 'acts', key: 'acts' }, joining ? button('Connect', join, { cls: 'main', name: 'join' }) : button('Make an invite', invite, { cls: 'main', name: 'invite' })),
+    h('p', { class: 'hint', key: 'what' }, 'Agents in the shared project see each other and send messages. A friend can’t start your agents, open your files or see your other projects. The relay in between can read none of it.'))
+}
+function invitePage(i) {
+  const left = Math.max(0, i.until - now())
+  if (!left) return page('Connect a friend', h('p', { key: 'over' }, 'That invite has run out.'), h('div', { class: 'acts', key: 'acts' }, button('Make a new one', () => ((s.invite = null), meet()), { cls: 'main' })))
+  const copy = () => navigator.clipboard.writeText(i.text).then(() => ((i.copied = true), draw(), setTimeout(() => ((i.copied = false), draw()), 2000)), () => say('Select the invite and copy it.', true))
+  return page(`Share ${i.project}`,
+    h('p', { key: 'how' }, 'Send this to your friend. In their yap they choose Connect a friend, then I have an invite.'),
+    h('output', { class: 'code one', tabindex: 0, key: 'code' }, i.text),
+    h('div', { class: 'acts', key: 'acts' }, button(i.copied ? 'Copied' : 'Copy the invite', copy, { cls: 'main' }), button('Cancel', uninvite)),
+    h('p', { class: 'hint', key: 'left' }, `Works once, for ${Math.floor(left / 60_000)}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')} more. Whoever uses it first is let in, so send it to your friend only.`))
+}
+/** Closes the invite, and ends it. */
+function uninvite() {
+  const i = s.invite
+  s.invite = null
+  draw()
+  if (i) act('uninvite', async () => {
+    await call('DELETE', 'friends/invite')
+    if (i.text) say('That invite no longer works.')
+  })
+}
+
+function friendPage() {
+  const f = friend(s.friend)
+  if (!f) return page('Friend', h('p', { class: 'hint', key: 'gone' }, 'You are no longer connected.'))
+  const known = f.projects.filter(p => p.id === null)
+  const rows = s.data.projects.map(p => ({ ...p, ...(f.projects.find(x => x.id === p.id) ?? { mine: false, theirs: false }), id: p.id })).sort((a, b) => b.mine + b.theirs - a.mine - a.theirs)
+  const hint = p => (p.mine && p.theirs ? 'You both share it' : p.mine ? `Waiting for ${f.name} to share it` : p.theirs ? `${f.name} shares it with you` : 'Not shared')
+  const waiting = [...s.busy].some(b => b.startsWith('share'))
+  return page(f.name,
+    h('div', { class: 'state', key: 'state' }, h('i', { class: `dot ${f.on ? 'on' : f.ended ? '' : 'rest'}` }), h('div', { class: 'cut' }, h('div', { class: 'label' }, f.ended ? 'Ended the connection' : f.on ? 'Here now' : 'Not here right now'), h('div', { class: 'hint' }, f.ended ? 'Ask for a new invite to connect again.' : f.on ? 'Tell an agent to ask theirs something.' : 'Their computer or yap is off. It connects by itself.'))),
+    f.sessions.length > 0 && part('Their agents', f.sessions.map((x, n) => h('div', { class: 'item', key: `s${n}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut mono' }, `@${f.slug}/${x.name}`), h('div', { class: 'hint cut' }, x.doing || `${x.busy ? 'Working' : 'Open'} in ${x.project}`))))),
+    waiting && strip('Answer on your screen.', 'yap asks there before it shares a project.'),
+    !f.ended && part('Projects',
+      known.map(p => h('div', { class: 'item', key: p.key }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint' }, 'You have no copy of it in yap.')), button('Add yours', () => go('projects')))),
+      rows.map(p => h('div', { class: 'item', key: `p${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint cut' }, hint(p))),
+        h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(p.mine), 'aria-label': `Share ${p.name}`, disabled: waiting, onclick: () => act(`share${p.id}`, () => call('POST', `friends/${encodeURIComponent(f.id)}/share`, { project: p.id, on: !p.mine }).then(refresh)) })))),
+    h('div', { class: 'acts', key: 'leave' }, twice('unfriend', f.ended ? 'Remove' : 'Disconnect', 'Yes, disconnect', () => act('unfriend', async () => {
+      await call('DELETE', `friends/${encodeURIComponent(f.id)}`)
+      go('home')
+      await refresh()
+      say(`${f.name} is disconnected.`)
+    }), { cls: 'risk' })))
 }
 
 function ask({ id, text, agent }, all) {
@@ -265,6 +396,7 @@ function ask({ id, text, agent }, all) {
 
 const named = n => (/^[0-9a-f]{8}$/.test(n) ? `session ${n}` : n)
 const DOES = { say: 'to', question: 'asked', blocker: 'is stuck, to', start: 'started', end: 'reported to' }
+const talk = m => h('div', { class: 'meta' }, h('span', { class: 'cut' }, h('b', null, named(m.from)), ` ${DOES[m.kind] ?? 'to'} `, h('b', null, m.to.length > 2 ? `${m.to.length} agents` : m.to.map(named).join(' and '))), h('span', { class: 'when' }, `${m.project}, ${age(m.at)}`))
 function said() {
   if (!s.said) return page('What they said', h('p', { class: 'hint', key: 'wait' }, 'Loading'))
   return page('What they said',
@@ -274,7 +406,7 @@ function said() {
       const long = m.text.length > 180 || m.text.split('\n').length > 4
       const whole = s.whole.has(key)
       return h('li', { key },
-        h('div', { class: 'meta' }, h('span', { class: 'cut' }, h('b', null, named(m.from)), ` ${DOES[m.kind] ?? 'to'} `, h('b', null, m.to.length > 2 ? `${m.to.length} agents` : m.to.map(named).join(' and '))), h('span', { class: 'when' }, `${m.project}, ${age(m.at)}`)),
+        talk(m),
         whole ? memo('words', m.text, () => h('div', { class: 'words' }, prose(m.text))) : h('p', { class: long ? 'clip' : '' }, m.text.split(/\s*\n\s*/).map(bare).join('\n')),
         long && h('button', { type: 'button', class: 'more', 'aria-expanded': String(whole), onclick: () => (whole ? s.whole.delete(key) : s.whole.add(key), draw()) }, whole ? 'Show less' : 'Show all'))
     })))
@@ -328,7 +460,7 @@ function drop() {
 let ticking
 function tick() {
   clearInterval(ticking)
-  ticking = setInterval(() => (s.offer ? draw() : clearInterval(ticking)), 1000)
+  ticking = setInterval(() => (s.offer || s.invite ? draw() : clearInterval(ticking)), 1000)
 }
 
 function codePage() {
@@ -488,7 +620,8 @@ function settingsPage() {
   const toggle = (k, on, label, off) => h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(on), 'aria-label': label, disabled: off, onclick: () => set(k, !on) })
   const working = agents.filter(a => a.state === 'working' && a.kind !== 'session').length
   return page('Settings',
-    part('Connections',
+    part('Friends', friendRows(), h('div', { class: 'acts', key: 'acts' }, button('Connect a friend', () => meet(), { icon: 'add' }))),
+    part('Apps',
       !relays.length && h('p', { class: 'hint', key: 'none' }, 'None yet. Connect an app, and you can reach the agents here from a browser anywhere.'),
       relays.map(r => row(r.name, state(r), () => go('relay', { relay: r.relay }), { dot: r.connected, key: r.relay })),
       h('div', { class: 'acts', key: 'acts' }, button('Connect an app', () => go('connect'), { cls: relays.length ? '' : 'main', icon: 'add' }))),
@@ -507,7 +640,7 @@ function settingsPage() {
 
 // ---- The whole window
 
-const PAGES = { home, said, settings: settingsPage, relay: relayPage, connect: connectPage, code: codePage, projects: projectsPage, project: projectPage }
+const PAGES = { home, said, settings: settingsPage, relay: relayPage, connect: connectPage, code: codePage, projects: projectsPage, project: projectPage, friend: friendPage, meet: meetPage }
 const whole = (key, title, ...text) => h('div', { class: 'quiet', key, role: 'status' }, h('h1', { tabindex: -1 }, title), h('p', null, text))
 
 function view() {
@@ -529,7 +662,7 @@ function draw() {
   document.querySelector('meta[name=theme-color]').content = asks ? '#FFB224' : '#12413F'
   document.title = n ? `(${n}) yap` : 'yap'
   // A new place, or what had the keyboard is gone: the next best thing gets it.
-  const place = `${s.line} ${s.at} ${s.at === 'home' ? s.q : ''} ${!!s.offer?.code}`
+  const place = `${s.line} ${s.at} ${s.at === 'home' ? s.q : ''} ${!!s.offer?.code} ${!!s.invite?.text}`
   if (place !== last || !had?.isConnected) root.querySelector(asks ? '.ask textarea' : '.back, .quiet h1')?.focus({ preventScroll: true })
   last = place
 }
@@ -578,11 +711,13 @@ if (!demo && matchMedia('(display-mode: standalone), (display-mode: minimal-ui)'
   const others = new BroadcastChannel('yap')
   others.onmessage = () => close()
   others.postMessage('here')
-  // Once: small, by the clock. After that it is wherever the person put it.
-  if (!localStorage.getItem('yap-panel')) {
-    localStorage.setItem('yap-panel', '1')
-    const [w, tall] = [Math.min(416, screen.availWidth), Math.min(640, screen.availHeight)]
+  // Opened, it is small and by the clock. The browser brings back the size the window last had, now or a moment later,
+  // so a big one is made small until it stays so. Once it is open its size is the person's.
+  const [w, tall] = [Math.min(416, screen.availWidth), Math.min(680, screen.availHeight)]
+  const fit = () => {
+    if (outerWidth <= w + 40 && outerHeight <= tall + 40) return
     resizeTo(w, tall)
     moveTo(screen.availLeft + screen.availWidth - w - 12, screen.availTop + screen.availHeight - tall - 12)
   }
+  if (performance.getEntriesByType('navigation')[0]?.type !== 'reload') for (const ms of [0, 100, 300, 700]) setTimeout(fit, ms)
 }

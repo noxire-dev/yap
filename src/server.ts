@@ -1,6 +1,7 @@
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { Agents, ClaudeCli, CodexCli, remembered } from './agent'
 import { Crew } from './crew'
@@ -12,6 +13,7 @@ import { SqliteStore } from './store'
 import { Relays, remote } from './bridge'
 import { Chats } from './chat'
 import { Dialog } from './dialog'
+import { Friends } from './friends'
 import { AnyPanes, Herdr, HerdrCore } from './herdr'
 import { own, spawn } from './start'
 import { login } from './startup'
@@ -81,7 +83,18 @@ setInterval(watch, 60_000)
 const sessions = new Sessions(ws, store, Date.now, new AnyPanes([new HerdrCore(), new Herdr()]), new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
 
 // The browsers `yap pair` let in, and the one line out to the relay they come through.
-const pairingFile = join(home, 'bridge.json')
+/** Whole or not at all: it holds keys. */
+const secretFile = (name: string) => {
+  const at = join(home, name)
+  return {
+    load: () => (existsSync(at) ? readFileSync(at, 'utf8') : null),
+    save: (text: string | null) => {
+      if (text === null) return rmSync(at, { force: true })
+      writeFileSync(`${at}.new`, text, { mode: 0o600 })
+      renameSync(`${at}.new`, at)
+    },
+  }
+}
 const chats = new Chats(new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), ws, home, store, undefined, undefined, { agents: remembered(), tracker: new Rinai(), folder: reveal })
 // Asked for now, so the first browser to say hello doesn't wait for it.
 void chats.agents()
@@ -90,21 +103,23 @@ if (process.platform !== 'win32') for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'
 const answerRemote = remote(sessions, () => store.projects(), chats)
 const answerLocal = local(sessions)
 const relays = new Relays({
-  file: {
-    load: () => (existsSync(pairingFile) ? readFileSync(pairingFile, 'utf8') : null),
-    // Whole or not at all: it holds the browsers' keys.
-    save: text => {
-      if (text === null) return rmSync(pairingFile, { force: true })
-      writeFileSync(`${pairingFile}.new`, text, { mode: 0o600 })
-      renameSync(`${pairingFile}.new`, pairingFile)
-    },
-  },
+  file: secretFile('bridge.json'),
   store,
   answer: answerRemote,
   vouch: q => vouch(q),
   name: computer(),
   on: fn => (chats as { on?: (fn: (thread: string) => void) => unknown }).on?.(fn),
   changed,
+})
+
+// Other people's yaps, on a pairing of their own: what a friend can reach is in src/friends.ts, and none of it is `remote`.
+const friends = new Friends({
+  sessions, store, changed, vouch: q => vouch(q),
+  projects: () => store.projects(),
+  first: path => ws.first(path),
+  pairing: secretFile('friends-line.json'),
+  file: secretFile('friends.json'),
+  name: userInfo().username,
 })
 
 // This server runs shell commands, so a web page must not be able to drive it:
@@ -272,7 +287,7 @@ server.reload({
     },
     '/api/app': api(() => {
       return {
-        version, startedAt, pid: process.pid, name: computer(), relays: relays.list(), agents: desk.agents(),
+        version, startedAt, pid: process.pid, name: computer(), relays: relays.list(), friends: friends.list(), me: friends.name(), agents: desk.agents(),
         projects: store.projects().map(p => ({ setup: '', dev: '', ...p })), settings: settings(), login: startsAtLogin(), tray: trayOn(),
         // What this computer can't do, the window doesn't offer.
         system: process.platform,
@@ -342,6 +357,15 @@ server.reload({
       // `relay`: that one only. `told`: the relay heard it too.
       DELETE: api(async (_, b) => ({ told: await relays.unpair(b.relay ? String(b.relay) : undefined) })),
     },
+    // Friends: `src/friends.ts`. Inviting, joining and sharing ask on the screen.
+    '/api/friends': { GET: api(() => ({ me: friends.name(), friends: friends.list() })) },
+    '/api/friends/invite': {
+      POST: api((_, b) => friends.invite(Number(b.project), b.me === undefined ? undefined : String(b.me), b.relay ? String(b.relay) : undefined)),
+      DELETE: api(() => friends.withdraw()),
+    },
+    '/api/friends/join': { POST: api((_, b) => friends.join(String(b.invite ?? ''), b.me === undefined ? undefined : String(b.me))) },
+    '/api/friends/:id': { DELETE: api(req => friends.remove(req.params.id)) },
+    '/api/friends/:id/share': { POST: api((req, b) => friends.share(req.params.id, Number(b.project), b.on === true)) },
     '/api/notes': {
       GET: api(req => sessions.notes(new URL(req.url).searchParams.get('cwd') ?? '')),
       POST: api((_, b) => sessions.note({ from: b.from || undefined, cwd: String(b.cwd ?? ''), text: String(b.text ?? ''), replaces: b.replaces == null ? undefined : Number(b.replaces) })),

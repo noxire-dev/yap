@@ -43,6 +43,7 @@ function rig(reviews: boolean[], o: { gateOk?: boolean; plan?: object; hang?: bo
     init: async () => {},
     branch: async () => 'main',
     slug: async () => 'acme/toy',
+    first: async () => 'f'.repeat(40),
     gateHint: () => '',
     worktree: async () => {},
     mergeBase: async () => true,
@@ -682,7 +683,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   const { store, ws, dirty } = rig([])
   const reg = new Sessions(ws, store, () => 1_000_000)
   const answer = local(reg)
-  assert.deepEqual(((await answer('hello', {})) as any).extensions, ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox'], 'v1: extensions by short name')
+  assert.deepEqual(((await answer('hello', {})) as any).extensions, ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox', 'friends'], 'v1: extensions by short name')
   const fetcher = async (url: string, init: RequestInit) => {
     if (url.includes('/yap/events'))
       return new Response((await events(reg, new URL(url).searchParams.get('cwd'))).pipeThrough(new TextEncoderStream()))

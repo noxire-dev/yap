@@ -298,6 +298,7 @@ const HELD_BYTES = 1024 * 1024
 export class Yap {
   status: Status = 'connecting'
   private heard: Set<(s: Status) => void> = new Set()
+  private pushes: Set<(kind: string, data: unknown) => void> = new Set()
   private ws: WebSocket | null = null
   private session: Sealed | null = null
   private calls = new Map<string, Call>()
@@ -354,6 +355,12 @@ export class Yap {
   onStatus(fn: (s: Status) => void): () => void {
     this.heard.add(fn)
     return () => void this.heard.delete(fn)
+  }
+
+  /** What the computer says unasked, by kind: what `watch` hands over, and anything newer than this client. */
+  onPush(fn: (kind: string, data: unknown) => void): () => void {
+    this.pushes.add(fn)
+    return () => void this.pushes.delete(fn)
   }
 
   private set(s: Status) {
@@ -552,6 +559,7 @@ export class Yap {
     this.failAll(new YapError(400, 'this line was closed'))
     this.watchers = []
     this.heard.clear()
+    this.pushes.clear()
     this.session = null
     const ws = this.ws
     this.ws = null
@@ -736,7 +744,10 @@ export class Yap {
       }
       return this.ask()
     }
-    if (m.push) return this.pushed(m.push, m.data)
+    if (m.push) {
+      for (const fn of [...this.pushes]) guard(() => fn(m.push, m.data))
+      return this.pushed(m.push, m.data)
+    }
     const c = this.calls.get(m.id)
     if (!c) return
     this.calls.delete(m.id)

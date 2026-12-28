@@ -168,6 +168,8 @@ export interface Workspace {
   branch(repo: string): Promise<string | null>
   /** `owner/repo` of the GitHub remote, or null. */
   slug(repo: string): Promise<string | null>
+  /** The repo's first commit, which every clone and fork has too. Throws, with what to do, when it can't be known. */
+  first(repo: string): Promise<string>
   /** A plausible gate command for the repo, or ''. */
   gateHint(repo: string): string
   /** Ensure `dir` is a worktree of `repo` on `branch`, created from `base` if new. */

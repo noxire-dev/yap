@@ -1,6 +1,6 @@
 // The window without a yap behind it: /app?demo=<scene>, for pictures and for trying a change. Scenes: ask, many, quiet,
 // long, first (nothing yet), idle, down (relays out of reach), late (a code about to run out), refuses (a relay that is
-// none), slow (the question on the screen is open), again (yap starts again), loading, stopped, out. The address picks
+// none), friends (two of them), slow (the question on the screen is open), again (yap starts again), loading, stopped, out. The address picks
 // the place, as in #settings, #said, #connect, #relay/<address>, #projects, #project/1. In the box for a project's path,
 // "gone", "file" and "plain" in it are no folder, a file and a folder without history. Everybody here is made up.
 const now = Date.parse('2026-12-28T14:32:00')
@@ -13,12 +13,17 @@ const AUTH = 'Old sign-ins are still in the first table. Drop them, or keep them
 const LONG = 'packages/enterprise-customer-portal/src/components/onboarding/steps/organisation/BillingAddressAutocompleteCombobox.tsx has two owners in `CODEOWNERS`, and they disagree in the last three pull requests about whether the address may be looked up before the person has agreed.\n\n- **Look it up at once**, as it is now: faster, and one owner calls it a leak.\n- **Ask first**: one more click for everybody, and the other owner calls it a step back.\n\nWhich of the two should I build? I can also put it behind a flag:\n\n```\nflags.lookupBeforeConsent = false\n```'
 const SCENES = {
   quiet: working, down: working, late: working, refuses: working, slow: working, again: working,
+  friends: working,
   idle: () => [agent('board', 'shop', 'idle')],
   first: () => [],
   ask: () => [agent('auth', 'shop', '', [AUTH]), ...working()],
   many: () => [agent('auth', 'shop', '', [AUTH], 9), agent('limits', 'relay', '', ['May I turn the relay off for a minute to try the new limit?'], 4), agent('type', 'website', '', ['Two headings do not fit on a phone. Shorten the words, or make them smaller?'], 1), ...working()],
   long: () => [agent('Outcome-first-rewrite-of-the-onboarding-and-every-email-it-sends in all eleven languages, with tests', 'enterprise-customer-portal-frontend-monorepo', '', [LONG])],
 }
+const FRIENDS = [
+  { id: 'f1', name: 'Mika', slug: 'mika', at: m(3000), on: true, ended: false, projects: [{ key: 'k1', id: 1, name: 'shop', mine: true, theirs: true }, { key: 'k9', id: null, name: 'shop-mobile', mine: false, theirs: true }], sessions: [{ project: 'shop', name: 'cart', doing: 'moving the cart to the new cookie', busy: true }, { project: 'shop', name: 'checkout', doing: '', busy: false }] },
+  { id: 'f2', name: 'Noor', slug: 'noor', at: m(9000), on: false, ended: false, projects: [{ key: 'k3', id: 3, name: 'website', mine: true, theirs: false }], sessions: [] },
+]
 const SAID = [
   [1, 'website', 'paint', ['type'], 'say', 'Go ahead, I am done in that file.'],
   [3, 'website', 'type', ['paint'], 'question', 'I need two lines in `index.html`. Is that all right?'],
@@ -53,6 +58,7 @@ export function play(scene) {
   const up = scene !== 'down'
   const data = {
     version: '0.2.0', startedAt: m(312), pid: 1, name: 'sam-pc', system: 'win32', login: some, tray: true,
+    me: 'Sam', friends: scene === 'friends' ? structuredClone(FRIENDS) : [],
     relays: !some ? [] : [
       { relay: RINAI, name: 'Rinai', page: 'https://rinai.dev/agents', connected: up, browsers: BROWSERS.map(b => ({ ...b, on: b.on && up })) },
       { relay: scene === 'long' ? 'https://a-relay-with-quite-a-long-name.infrastructure.example.com' : 'https://relay.example.com', name: scene === 'long' ? 'a-relay-with-quite-a-long-name.infrastructure.example.com' : 'relay.example.com', page: null, connected: true, browsers: [] },
@@ -71,7 +77,11 @@ export function play(scene) {
       if (scene === 'loading') return new Promise(() => {})
       if (scene === 'out') throw new Error('out')
       if (path === 'app') return structuredClone(data)
-      if (path === 'said') return scene === 'first' ? [] : structuredClone(SAID)
+      if (path === 'friends/invite') return method === 'DELETE' ? {} : (await wait(300), { invite: `yap-friend.${'WyJodHRwczovL3lhcC5yaW5haS5kZXYiLCI0ZjFjOWE3MGJlMmQ4ODM2LjVhZDAxYzdlLlprM3ZRMHg4eVdKbTVUMXJCbjZzTGhDMmRQZ0V1QTlmVnRYb0tpN1JxTXciLCJTYW0iLCJzaG9wIl0'}`, until: now + 583_000 })
+      if (path === 'friends/join') return await wait(300), data.friends.push(structuredClone(FRIENDS[0])), { id: 'f1', name: 'Mika', project: 'shop', here: true }
+      if (path.endsWith('/share')) for (const f of data.friends) for (const p of f.projects) if (p.id === body.project) p.mine = body.on
+      if (path.startsWith('friends/') && method === 'DELETE') data.friends = data.friends.filter(f => f.id !== path.split('/')[1])
+      if (path === 'said') return scene === 'first' ? [] : scene === 'friends' ? structuredClone([{ at: m(2), project: 'shop', from: 'mika/cart', to: ['auth'], kind: 'say', text: 'Yes, in `cart.ts`. I will read both names until yours is merged.' }, { at: m(3), project: 'shop', from: 'auth', to: ['mika/cart'], kind: 'question', text: 'Does the cart read the session cookie? I am renaming it.' }, ...SAID]) : structuredClone(SAID)
       if (path === 'browsers/offer' && method === 'POST') {
         await wait(scene === 'slow' ? 60_000 : 300)
         if (scene === 'refuses') throw new Error(`${body.relay} is not a relay this yap can use. If it should be one, it may need an update.`)
