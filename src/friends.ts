@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { Yap, type Saved, type Status } from '../sdk/remote'
-import { Relays } from './bridge'
+import { OFFER, Relays } from './bridge'
 import type { Project } from './ports'
 import { type Away, type AwaySession, type Sessions, norm } from './sessions'
 
@@ -72,7 +72,9 @@ const oops = (status: number, why: string) => Object.assign(new Error(why), { st
 /** A name somebody else chose, fit for a sentence an agent or a person reads. */
 const plain = (v: unknown, max = 40) => String(v ?? '').replace(/[^\p{L}\p{N} ._-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
 const slugged = (v: string) => v.normalize('NFKD').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 24)
-const line = (v: unknown, max: number) => String(v ?? '').replace(/[\x00-\x1f\x7f`"]+/g, ' ').trim().slice(0, max)
+/** What they wrote, with nothing in it that moves a cursor, turns text around or ends a line in a way only some see. */
+const words = (v: unknown) => String(v ?? '').replace(/\r\n?|[\v\f\x85\u2028\u2029]/g, '\n').replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, '').trim()
+const line = (v: unknown, max: number) => String(v ?? '').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069`"]+/g, ' ').trim().slice(0, max)
 
 const MARK = 'yap-friend.'
 interface Invite {
@@ -80,14 +82,16 @@ interface Invite {
   code: string
   name: string
   project: string
+  /** The project itself: what it is called is the inviter's word, and says nothing about which one it is here. */
+  key: string
 }
-const write = (i: Invite) => MARK + Buffer.from(JSON.stringify([i.relay, i.code, i.name, i.project])).toString('base64url')
+const write = (i: Invite) => MARK + Buffer.from(JSON.stringify([i.relay, i.code, i.name, i.project, i.key])).toString('base64url')
 export function readInvite(text: string): Invite {
   try {
-    const [relay, code, name, project] = JSON.parse(Buffer.from(text.trim().slice(MARK.length), 'base64url').toString()).map(String)
+    const [relay, code, name, project, key] = JSON.parse(Buffer.from(text.trim().slice(MARK.length), 'base64url').toString()).map(String)
     // In the clear only on this computer, as a relay under test is.
-    if (!text.trim().startsWith(MARK) || !code || !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:|$))[^\s"#]+$/.test(relay)) throw 0
-    return { relay, code, name: plain(name) || 'Somebody', project: plain(project) || 'a project' }
+    if (!text.trim().startsWith(MARK) || !code || !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:|$))[^\s"#@]+$/.test(relay) || !/^[0-9a-f]{32}$/.test(key)) throw 0
+    return { relay, code, name: plain(name) || 'Somebody', project: plain(project) || 'a project', key }
   } catch {
     throw new Error('That is not a whole invite. Copy all of it: it starts with yap-friend.')
   }
@@ -98,7 +102,7 @@ export class Friends implements Away {
   private me = ''
   private live = new Map<string, Live>()
   private relays: Relays
-  private invited: { share: string; until: number } | null = null
+  private invited: { share: string; at: number; until: number } | null = null
   private question = ''
   /** What we asked those who joined us and they have not answered yet. */
   private asked = new Map<number, { friend: string; done: (a: any) => void; fail: (e: Error) => void }>()
@@ -139,6 +143,12 @@ export class Friends implements Away {
       file: o.pairing,
       name: 'yap',
       question: () => this.question,
+      admit: (verb, from) => {
+        if (verb !== 'friend.say') throw oops(400, `a friend can't ask for ${line(verb, 40)}`)
+        const f = this.all.find(f => f.id === from)
+        if (!f) throw oops(403, 'not connected')
+        this.pace(f)
+      },
       answer: (verb, body, from) => this.answer(verb, body as any, from),
       changed: () => (this.look(), o.changed()),
     })
@@ -239,10 +249,10 @@ export class Friends implements Away {
     const key = await this.key(p)
     this.question = `Invite a friend to ${p.name}? Their agents and yours there will see each other and can send messages. They can't start agents or open your files.`
     const { code, until, relay: at } = await this.relays.offer(relay)
-    this.invited = { share: key, until }
+    this.invited = { share: key, at: until - OFFER, until }
     this.save()
     this.later(() => this.tidy(), until - this.now() + 1000)
-    return { invite: write({ relay: at, code, name: this.called(), project: p.name }), until }
+    return { invite: write({ relay: at, code, name: this.called(), project: p.name, key }), until }
   }
 
   withdraw() {
@@ -257,30 +267,30 @@ export class Friends implements Away {
     if (this.relays.list().length) void this.relays.unpair().catch(() => {})
   }
 
-  /** Takes an invite. The project is shared back at once when there is a copy of it here. */
+  /** Takes an invite. Its project, and no other, is shared back at once when there is a copy of it here. */
   async join(text: string, name?: string) {
     const i = readInvite(text)
     this.rename(name)
+    await this.learn()
+    // By its name here: the invite may call it anything.
+    const here = this.here(i.key)
     await this.o.vouch(
       [
-        `Connect with ${i.name}? Their agents and yours will see each other in ${i.project} and can send messages. They can't start agents or open your files.`,
+        `Connect with ${i.name}? Their agents and yours will see each other in ${here?.name ?? i.project} and can send messages. They can't start agents or open your files.`,
+        ...(here ? (here.name === i.project ? [] : [`They call this project ${i.project}.`]) : ['There is no copy of it in your yap, so nothing of yours is shared yet.']),
         ...(i.relay === 'https://yap.rinai.dev' ? [] : [`It connects through ${i.relay}.`]),
       ].join('\n\n'),
     )
     const saved = await Yap.pair(i.relay, i.code, 'yap').catch(e => {
       throw oops(e?.status ?? 400, e?.status === 403 ? 'That invite was used already, or ran out. Ask for a new one.' : e?.status === 503 ? "Your friend's computer is not connected right now. Ask them to open yap." : String(e?.message ?? e))
     })
-    const f: Kept = { id: `${saved.device}.${saved.id}`, name: i.name, slug: this.slug(i.name), at: this.now(), shares: [], saved }
+    const f: Kept = { id: `${saved.device}.${saved.id}`, name: i.name, slug: this.slug(i.name), at: this.now(), shares: here ? [i.key] : [], saved }
     this.all.push(f)
     this.save()
     this.dial(f)
     await this.hi(f).catch(() => {})
-    await this.learn()
-    const theirs = this.of(f).state?.projects ?? []
-    f.shares = theirs.filter(t => this.here(t.key)).map(t => t.key)
-    this.save()
     this.look()
-    return { id: f.id, name: f.name, project: i.project, here: f.shares.length > 0 }
+    return { id: f.id, name: f.name, project: here?.name ?? i.project, here: !!here }
   }
 
   /** `on`: asks the person first. Off is at once. */
@@ -289,7 +299,7 @@ export class Friends implements Away {
     const p = this.project(project)
     const key = await this.key(p)
     if (f.shares.includes(key) === on) return
-    if (on) await this.o.vouch(`Share ${p.name} with ${f.name}? Their agents and yours there will see each other and can send messages.`)
+    if (on) await this.o.vouch(`Share ${p.name} with ${f.name} (@${f.slug})? Their agents and yours there will see each other and can send messages.`)
     f.shares = on ? [...f.shares, key] : f.shares.filter(k => k !== key)
     this.save()
     this.look()
@@ -357,8 +367,19 @@ export class Friends implements Away {
   private async answer(verb: string, body: any, from: string): Promise<unknown> {
     let f = this.all.find(f => f.id === from)
     if (!f) {
-      // Only an invite that is out makes a friend. A key without one is left from a yap that ended halfway.
-      if (verb !== 'friend.hi' || !this.invited) throw oops(403, 'this invite is over: ask for a new one')
+      // Only who took the invite that is out becomes a friend. One that took an earlier one and kept quiet does not get
+      // this one's project: its key goes.
+      const met = this.relays.list().flatMap(r => r.browsers).find(b => b.id === from)
+      if (verb !== 'friend.hi' || !this.invited || !met || met.at < this.invited.at || this.now() > this.invited.until + 60_000) {
+        this.later(() => {
+          if (this.all.some(f => f.id === from)) return
+          try {
+            this.relays.remove(from)
+          } catch {}
+          this.tidy()
+        }, 200)
+        throw oops(403, 'this invite is over: ask for a new one')
+      }
       const name = plain(body.name) || 'A friend'
       f = { id: from, name, slug: this.slug(name), at: this.now(), shares: [this.invited.share] }
       this.invited = null
@@ -367,8 +388,6 @@ export class Friends implements Away {
     }
     if (verb === 'friend.hi') {
       this.of(f).told = ''
-      const name = plain(body.name)
-      if (name && name !== f.name) (f.name = name), this.save()
       return this.state(f)
     }
     if (verb === 'friend.got') {
@@ -387,6 +406,14 @@ export class Friends implements Away {
     return this.heard(f, verb.slice(7), body)
   }
 
+  /** One more message of theirs, if it still fits. */
+  private pace(f: Kept) {
+    const l = this.of(f)
+    l.heard = l.heard.filter(at => this.now() - at < WINDOW)
+    if (l.heard.length >= RATE) throw oops(429, `that is ${RATE} messages in ten minutes, the most ${this.called()}'s yap takes: finish what you have, and leave the rest to the people`)
+    return l.heard
+  }
+
   /** What either side says to the other. */
   private async heard(f: Kept, verb: string, body: any): Promise<unknown> {
     if (!this.all.includes(f)) throw oops(403, 'not connected')
@@ -397,14 +424,12 @@ export class Friends implements Away {
       return {}
     }
     if (verb !== 'say') throw oops(400, `a friend can't ask for ${line(verb, 40)}`)
+    // Those that are refused count too.
+    this.pace(f).push(this.now())
     const p = f.shares.includes(body?.project) ? this.here(body.project) : undefined
     if (!p) throw oops(403, `${this.called()} does not share that project`)
-    const l = this.of(f)
-    l.heard = l.heard.filter(at => this.now() - at < WINDOW)
-    if (l.heard.length >= RATE) throw oops(429, `that is ${RATE} messages in ten minutes, the most ${this.called()}'s yap takes: finish what you have, and leave the rest to the people`)
-    const text = String(body.text ?? '').trim()
+    const text = words(body.text)
     if (!text || text.length > LONG) throw oops(413, `a message to a friend is 1 to ${LONG} characters`)
-    l.heard.push(this.now())
     const id = (v: unknown) => (/^[\w-]{8,64}$/.test(String(v ?? '')) ? String(v) : undefined)
     return this.o.sessions.hear({
       friend: f.name, project: p.path, text,
@@ -430,9 +455,8 @@ export class Friends implements Away {
         })).filter((x: AwaySession) => x.id),
       })),
     }
-    const name = plain(s?.name)
-    if (name && name !== f.name) (f.name = name), this.save()
-    else this.o.changed()
+    // Not their name: it is the one they came with, or a friend could become another one.
+    this.o.changed()
     // A project they share that came to yap here since.
     void this.learn()
   }

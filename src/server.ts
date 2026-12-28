@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { userInfo } from 'node:os'
 import { join } from 'node:path'
 import { Agents, ClaudeCli, CodexCli, remembered } from './agent'
@@ -21,7 +21,9 @@ import { loginCommand, trayOn } from './tray'
 import { Desk, Doors, browse, computer, ours, page, pickFolder, proof, reveal } from './window'
 import { LocalWorkspace } from './workspace'
 
-mkdirSync(home, { recursive: true })
+// Nobody else's: what agents and people said is in there, not only the keys. Windows keeps it so by where it is.
+mkdirSync(home, { recursive: true, mode: 0o700 })
+if (process.platform !== 'win32') chmodSync(home, 0o700)
 
 // The port first: two yaps can start at once, and the one that comes second must not have touched the other's work.
 // Whoever asks before this one is ready waits for it.
@@ -141,6 +143,10 @@ function foreign(req: Request) {
 const tokenFile = join(home, 'token')
 if (!existsSync(tokenFile)) writeFileSync(tokenFile, randomBytes(24).toString('hex'), { mode: 0o600 })
 const token = readFileSync(tokenFile, 'utf8').trim()
+// For hooks/yap.sh, which has no way to work out a proof: a new question at each start, so one that was put to another
+// program while yap was down is never the one asked again.
+const riddle = randomBytes(32).toString('hex')
+writeFileSync(join(home, 'hook'), `${riddle} ${proof(token, port, riddle)}\n`, { mode: 0o600 })
 // The window signs in with a ticket the token bought, signs what it asks, and may call /api/*, which the hooks are not part of.
 const doors = new Doors(token)
 /** A link that carries a secret, as it may stand on a command line. */

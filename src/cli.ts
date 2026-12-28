@@ -162,7 +162,7 @@ async function daemon() {
     for (let i = 0; i < 50 && (await running().catch(() => null)); i++) await Bun.sleep(100)
     await Bun.sleep(200)
   }
-  mkdirSync(home, { recursive: true })
+  mkdirSync(home, { recursive: true, mode: 0o700 })
   const log = openSync(join(home, 'daemon.log'), 'a')
   // From home: it lives on after the folder this was typed in, and takes nothing from it.
   const it = spawn(own('server.ts'), { cwd: home, detached: true, stdio: ['ignore', log, log], windowsHide: true })

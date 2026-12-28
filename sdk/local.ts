@@ -145,6 +145,15 @@ export const wakePrompt = (e: { from: string }) => `yap: a message from ${e.from
 
 type Fetch = (url: string, init: RequestInit) => Promise<Response>
 
+/** Throws unless what answers at `url` has the token too: with yap down any program could take its port, and be sent it. */
+export async function prove(url: string, token: string) {
+  const { createHmac, randomBytes } = await import('node:crypto')
+  const nonce = randomBytes(32).toString('hex')
+  const res = await fetch(`${url}/api/proof/${nonce}`, { redirect: 'error' })
+  const said: any = await res.json().catch(() => null)
+  if (said?.proof !== createHmac('sha256', token).update(`yap ${new URL(url).port} ${nonce}`).digest('hex')) throw new Error("what answers there can't show that it is your yap")
+}
+
 export class YapLocal {
   constructor(
     readonly url: string,
@@ -163,9 +172,10 @@ export class YapLocal {
     const home = process.env.YAP_HOME ?? join(homedir(), '.yap')
     const url = `http://127.0.0.1:${process.env.YAP_PORT ?? 4170}`
     const token = () => readFileSync(join(home, 'token'), 'utf8').trim()
+    const fetcher: Fetch = o.fetcher ?? (async (to, init) => (await prove(url, token()), fetch(to, init)))
     let yap: YapLocal | undefined
     try {
-      yap = new YapLocal(url, token(), o.fetcher)
+      yap = new YapLocal(url, token(), fetcher)
       await yap.hello()
       return yap
     } catch (e) {
@@ -173,7 +183,7 @@ export class YapLocal {
     }
     await o.start()
     // A first start writes the token.
-    yap = new YapLocal(url, token(), o.fetcher)
+    yap = new YapLocal(url, token(), fetcher)
     await yap.hello()
     return yap
   }

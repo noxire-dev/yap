@@ -285,6 +285,10 @@ The hooks ack: each one runs `hooks/yap.sh`, which sends `?ack=` from `~/.yap/se
 answer, then writes its `seq` to that file. The `seq` comes back in an `x-yap-seq` header, so the body stays
 what Claude Code reads. `SessionEnd` removes it.
 
+With yap down another program can take its port, so the hook first asks `/api/proof/<question>` and sends nothing to one that
+answers wrong. The question and its answer are in `~/.yap/hook`, new at each start of yap. `yap`, `yap mcp`, the icon and
+`YapLocal.connect()` make up a question of their own each time.
+
 Another agent is one more adapter like it, or none (above): a harness can call `/yap` directly.
 
 ## Handed on the board
@@ -353,7 +357,8 @@ Two people connect their yaps, and their agents in the projects **both** share s
 It is `src/friends.ts`. One invites, the other joins:
 
 - `yap invite` in a project, or **Connect a friend** in the window, makes an invite: `yap-friend.` and base64url of
-  `[relay, code, name, project]`. It works once, for ten minutes. Both people are asked on their own screen first, and so
+  `[relay, code, name, project, key]`. It works once, for ten minutes, for that one project: the one who joins is asked about
+  it by its name on their own computer, and shares no other. Both people are asked on their own screen first, and so
   is anybody who later shares one more project.
 - The line is a browser's (Remote, below): the one who joined holds the browser's end, with the same pairing, keys and
   relay, so the relay reads none of it. The one who invited has a computer id for friends alone, kept apart from the
@@ -367,11 +372,16 @@ What a friend's yap may call, on either end, and nothing else (`remote`'s verbs 
 |---|---|---|
 | `friend.hi` | `name` | The one who joined says who they are; answers what the other shares |
 | `friend.state` | `name`, `projects` | The shared projects, `[{ key, name, sessions }]`, sent when it changes. `sessions` is `[{ id, name, doing, busy, files }]`, the last six files, and is empty until the other shares the project too |
-| `friend.say` | `project` (its key), `from`, `back`, `to`?, `id`, `kind`, `text`, `re`? | A message to one session there, or all in that project. 16,000 characters and 30 messages in ten minutes at most, so two agents can't keep each other going all night |
+| `friend.say` | `project` (its key), `from`, `back`, `to`?, `id`, `kind`, `text`, `re`? | A message to one session there, or all in that project. 16,000 characters and 30 messages in ten minutes at most, refused ones counted, so two agents can't keep each other going all night |
 | `friend.bye` | | Ends it for both |
 
 The one who invited asks the other the same by a push, `{ push: "friend", data: { n, verb, body } }`, answered with
 `friend.got { n, answer }` or `{ n, error }`.
+
+What a friend's yap says is shown as theirs: each line of a message after the first starts with `>`, so none can pass for
+yap's or the user's, and a session is told of five of their sessions in ten minutes at most. A friend keeps the name they
+came with. An agent here still reads what theirs write, and one that may do anything without asking could be talked into
+it: connect with people you would let write to your agents.
 
 Only a message addressed to a friend leaves the computer: `say` with no `to` stays here, and the web can't send one.
 Nothing is kept for a friend who is away: the call is refused and says so. A friend sees no other project, starts
@@ -410,7 +420,7 @@ for someone building an app.
 2. The page shows what the link would connect and uses it only on a click: a link from somebody else would connect
    the browser to their computer. It trades the device and code for an id and a token (`POST /claim`), and meets the
    computer on the line (below) with the link secret, which the relay never sees. A link works once, within ten minutes;
-   the relay burns its code at five wrong guesses.
+   the relay burns its code at a thousand wrong guesses, and takes 30 a minute from one address.
 3. `yap bridge` lists the relays and their browsers, `yap unpair <id>` removes a browser, `yap unpair <relay>` leaves a
    relay and `yap unpair` all of them. The computer forgets the
    key first, so a removed browser is out whether or not the relay hears of it.
@@ -486,7 +496,7 @@ in whatever order they finish. `id` is the browser's, 8 to 64 of `A-Z a-z 0-9 - 
 SEAL(HKDF(KEY, empty, "yap/2 held " who), nonce, JSON of { at, until, body }, aad = "yap/2 held " who " " id)`. `body` is what `chat` takes, `until` 24 hours
 on. The computer fetches them in order when it connects, and runs one only if a browser that is here sealed it under that id, `until`
 is ahead and no more than 25 hours off, and that id has not run: it is the call's id too, so `chat` asked again with it
-gets the start's answer. 20 per computer, 1 MB each, 24 hours.
+gets the start's answer. 20 from one browser and 100 for one computer, 1 MB each, 24 hours.
 
 ### The relay
 
@@ -503,7 +513,9 @@ gets the start's answer. 20 per computer, 1 MB each, 24 hours.
 | `DELETE /d/<device>` | `Bearer <secret>` | unpair |
 | `GET /` | none | `{ protocol: "yap", version: 2 }` |
 
-It keeps hashes of the computer's secret, the pairing code and the browsers' tokens, and held starts, sealed.
+It keeps hashes of the computer's secret, the pairing code and the browsers' tokens, and held starts, sealed. A computer that
+never connected is forgotten after a day, and one that unpairs at once. One address gets 10 new computers, 30 claims and 600
+calls a minute, then 429. It writes no line per request: that would have a browser's token in it.
 
 A binary message from a browser goes to the computer with 8 bytes in front that name the socket it came on; the computer
 puts the same 8 in front of what is for that socket, and the relay takes them off. Text is the relay's own, JSON:

@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { type Agent, Desk, Doors, appBrowser, byNeed, others, page, proof } from './window'
 import { Chats, short } from './chat'
 import { Sessions } from './sessions'
+import { which } from './start'
 import { SqliteStore } from './store'
 
 const HOST = '127.0.0.1:4193'
@@ -86,6 +87,20 @@ const sign = (pass: string, at: number, method: string, path: string) => {
     assert.equal(hook, '0', 'a hook says nothing')
     assert.deepEqual([...new Set(heard)], ['/api/proof null'], 'only the question went out')
     assert.equal(heard.length, 4)
+    // Claude Code's hook has a question yap left with its answer, and asks it first.
+    const sh = which('sh')
+    if (sh) {
+      const claude = async (want: string) => {
+        heard.length = 0
+        writeFileSync(join(home, 'hook'), `${'ab'.repeat(32)} ${want}\n`)
+        const p = Bun.spawn([sh, join(import.meta.dir, '..', 'hooks', 'yap.sh').replace(/\\/g, '/'), 'pre'], { env: { ...process.env, YAP_HOME: home, YAP_PORT: String(other.port), YAP_AGENT: '', YAP_SESSION: '' }, stdin: new Blob(['{"session_id":"x"}']), stdout: 'pipe', stderr: 'pipe', windowsHide: true })
+        return (await new Response(p.stdout).text()) + (await p.exited)
+      }
+      assert.equal(await claude(proof('a token', other.port!, 'ab'.repeat(32))), '0')
+      assert.deepEqual(heard, ['/api/proof null'], 'it hears nothing and gets no say')
+      await claude(proof('a token', 4170, 'ab'.repeat(32)))
+      assert.deepEqual(heard, ['/api/proof null', '/api/hook a token'], 'who knows the answer gets the event')
+    }
   } finally {
     await other.stop(true)
     rmSync(home, { recursive: true, force: true })

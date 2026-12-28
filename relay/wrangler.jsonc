@@ -5,5 +5,12 @@
   "compatibility_date": "2026-08-21",
   "durable_objects": { "bindings": [{ "name": "DEVICE", "class_name": "Device" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Device"] }],
-  "observability": { "enabled": true }
+  // Errors only: a line for each request would have a browser's token in its headers, and everybody's address.
+  "observability": { "enabled": true, "logs": { "enabled": true, "invocation_logs": false } },
+  // For one address, in a minute.
+  "ratelimits": [
+    { "name": "PAIRS", "namespace_id": "4170", "simple": { "limit": 10, "period": 60 } },
+    { "name": "CLAIMS", "namespace_id": "4171", "simple": { "limit": 30, "period": 60 } },
+    { "name": "CALLS", "namespace_id": "4172", "simple": { "limit": 600, "period": 60 } }
+  ]
 }

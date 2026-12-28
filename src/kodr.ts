@@ -5,7 +5,7 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { type Message, type Peer, wakePrompt, YapLocal } from '../sdk/local'
+import { type Message, type Peer, wakePrompt, YapLocal, prove } from '../sdk/local'
 import { label, threadChips } from './kodrChips'
 import { own, spawn } from './start'
 
@@ -90,6 +90,7 @@ const yapHome = process.env.YAP_HOME ?? join(homedir(), '.yap')
 const yapUrl = `http://127.0.0.1:${process.env.YAP_PORT ?? 4170}`
 async function allSessions(): Promise<Peer[]> {
   const token = readFileSync(join(yapHome, 'token'), 'utf8').trim()
+  await prove(yapUrl, token)
   const r = await fetch(`${yapUrl}/api/sessions`, { headers: { 'x-yap-token': token } })
   if (!r.ok) throw new Error(String(r.status))
   return r.json()

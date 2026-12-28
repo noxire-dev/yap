@@ -285,7 +285,7 @@ export class Bridge {
 const RINAI = 'https://yap.rinai.dev'
 const PAGES: Record<string, string> = { [RINAI]: 'https://rinai.dev/agents' }
 /** How long a link works. The relay's own limit is the same. */
-const OFFER = 10 * 60_000
+export const OFFER = 10 * 60_000
 /** Answers outlive a held start's day by an hour, so nothing sealed for later is still good once its answer is forgotten. */
 const KEEP = 25 * 60 * 60_000
 /** Calls that change nothing: asked again they are simply answered again. Any other verb is taken to change something. */
@@ -295,6 +295,8 @@ const oops = (status: number, why: string) => Object.assign(new Error(why), { st
 const ID = /^[\w-]{8,64}$/
 /** Browser windows at once. Nobody has so many; a relay could say so, and each takes memory. */
 const MANY = 100
+/** And of one browser, so that none takes the places of the rest. */
+const EACH = 20
 
 /** A browser that may reach this computer. */
 interface Browser {
@@ -359,6 +361,10 @@ export class Links {
       answer: (verb: string, body: unknown, from: string) => Promise<unknown>
       /** Asks the person at this computer, and throws unless they say yes. */
       vouch: (question: string) => Promise<unknown>
+      /** Throws at a call that is not to be answered at all, before anything is written down about it. */
+      admit?: (verb: string, from: string) => void
+      /** Whether another relay calls somebody that. The ids are the relays' own, and one could take a name that is another's. */
+      taken?: (id: string) => boolean
       /** What to ask them, where it is not a browser that comes in. */
       question?: () => string
       /** This computer's name, as a person knows it. */
@@ -410,6 +416,10 @@ export class Links {
     this.o.changed?.()
   }
 
+  knows(id: string) {
+    return !!this.who(id)
+  }
+
   private who(id: string) {
     return this.paired?.browsers?.find(b => b.id === id)
   }
@@ -431,8 +441,8 @@ export class Links {
    */
   async offer(relay?: string, page?: string): Promise<{ link: string | null; code: string; until: number }> {
     relay = trim(relay || this.paired?.relay || RINAI)
-    if (!/^https?:\/\/[^\s"#]+$/.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
-    if (page && !/^https?:\/\/[^\s"#]+$/.test(page)) throw new Error('a page is a URL, like https://example.com/agents')
+    if (!/^https?:\/\/[^\s"#@]+$/.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
+    if (page && !/^https?:\/\/[^\s"#@]+$/.test(page)) throw new Error('a page is a URL, like https://example.com/agents')
     const taken = this.taken
     const there = await this.ask(`${relay}/`).catch(() => null)
     if (!there || there.status >= 500) throw away(relay)
@@ -509,7 +519,7 @@ export class Links {
     if (m.k === 'open' && /^[0-9a-f]{16}$/.test(m.conn ?? '') && /^[0-9a-f]{16}$/.test(m.id ?? '')) {
       // Removed while the relay was out of reach. With a link out it may be the newcomer.
       if (!this.who(m.id!) && !(this.offered && this.now() < this.offered.until)) return this.bridge?.tell({ k: 'revoke', id: m.id! })
-      if (this.sockets.size >= MANY && !this.sockets.has(m.conn!)) return
+      if (!this.sockets.has(m.conn!) && (this.sockets.size >= MANY || [...this.sockets.values()].filter(s => s.id === m.id).length >= EACH)) return
       this.sockets.set(m.conn!, { conn: m.conn!, id: m.id!, queue: Promise.resolve(), out: Promise.resolve(), session: null, proven: false, watch: {}, last: {} })
     }
     if (m.k === 'close' && m.conn) {
@@ -579,7 +589,7 @@ export class Links {
     const offered = this.offered
     if (!offered || this.now() >= offered.until) throw new Error('no link is out')
     // The relay names the newcomer, and must not name it after a browser that is here: its key would be lost.
-    if (this.who(s.id)) throw new Error('already paired')
+    if (this.who(s.id) || this.o.taken?.(s.id)) throw new Error('already paired')
     const met = await meet(offered.secret, who(this.paired!.device, s.id), frame)
     // Two at once: the first one had it.
     if (this.offered !== offered) throw new Error('that link was used')
@@ -628,6 +638,11 @@ export class Links {
     try {
       const had = store.answer(browser, id)
       if (had) return Promise.resolve(had.data ? JSON.parse(had.data) : { error: 'yap stopped while it was doing this, so it may be half done: look before you ask again', status: 409 })
+      try {
+        this.o.admit?.(verb, browser)
+      } catch (e: any) {
+        return Promise.resolve({ error: String(e?.message ?? e), status: Number(e?.status) || 400 })
+      }
       // Written down before it runs: what can't be remembered is not begun.
       store.dropAnswers(this.now() - KEEP)
       store.saveAnswer(browser, id, this.now(), null)
@@ -819,6 +834,7 @@ export class Relays {
     this.all.push(one)
     one.links = new Links({
       ...this.o,
+      taken: id => this.all.some(r => r !== one && r.links.knows(id)),
       file: { load: () => one.kept, save: text => ((one.kept = text), this.save()) },
       vouch: async q => {
         if (this.asking) throw oops(409, 'yap is asking about a browser on your screen already: answer that first')
@@ -889,7 +905,8 @@ export class Relays {
     const gone = relay ? [this.find(relay)] : this.paired()
     if (!gone.length) throw new Error('this computer is not paired')
     const told = await Promise.all(gone.map(r => r.links.unpair()))
-    this.all = this.all.filter(r => !gone.includes(r))
+    // One that was paired anew while the relay was told stays.
+    this.all = this.all.filter(r => !gone.includes(r) || r.kept || r.making)
     return told.every(Boolean)
   }
 

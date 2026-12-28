@@ -15,7 +15,7 @@ const relay = `http://127.0.0.1:${port}`
 const state = mkdtempSync(join(tmpdir(), 'yap-relay-'))
 // The computer's clock runs ten times as fast here, and so does the relay's patience with it.
 const FAST = 10
-const dev = Bun.spawn(['bun', 'x', 'wrangler', 'dev', '-c', 'wrangler.rinai.jsonc', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', state, '--var', `QUIET:${50_000 / FAST}`, '--show-interactive-dev-session=false'], {
+const dev = Bun.spawn(['bun', 'x', 'wrangler', 'dev', '-c', 'wrangler.rinai.jsonc', '--ip', '127.0.0.1', '--port', String(port), '--persist-to', state, '--var', `QUIET:${50_000 / FAST}`, '--var', 'UNUSED:9000', '--show-interactive-dev-session=false'], {
   cwd: import.meta.dir, stdout: 'ignore', stderr: 'ignore', stdin: 'ignore', windowsHide: true,
 })
 const until = async (what: string, ok: () => unknown) => {
@@ -66,13 +66,14 @@ try {
   }
   assert.equal(stored(), 0)
 
-  // A code while the computer is not there is not spent, and the relay's half is good for five guesses.
+  // A code while the computer is not there is not spent, and a few wrong guesses don't spoil it for whoever has it.
   const p = (await ask('POST', '/pair')).body
   assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
   assert.equal(stored(), 1, 'pairing is what stores')
   assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503)
   for (let i = 0; i < 5; i++) assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: 'nope' })).status, 403)
-  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 403, 'burned')
+  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code })).status, 503, 'still good')
+  assert.equal((await ask('POST', '/claim', '', { v: 2, device: p.device, code: p.code, more: 'x'.repeat(5000) })).status, 410, 'nothing that long is read')
   // A page or a yap from before the line was encrypted is told what to do, and spends nothing.
   assert.equal((await ask('POST', '/claim', '', { device: p.device, code: p.code })).status, 410)
   assert.match((await ask('POST', `/d/${p.device}/hello`, 'x', {})).body.error, /yap pair/)
@@ -185,6 +186,15 @@ try {
   await until('told', () => second.status === 'revoked')
   assert.equal((await ask('POST', '/code', secret, { device })).status, 401)
   dead.destroy()
+
+  // A computer that never came and one that left take no room, and nobody gets to ask without end.
+  await until('nothing is kept', () => stored() === 0)
+  const asked: number[] = []
+  for (let i = 0; i < 31; i++) asked.push((await ask('POST', '/claim', '', { v: 2, device, code: 'x' })).status)
+  assert.ok(asked.includes(429), 'guesses are counted')
+  const made: number[] = []
+  for (let i = 0; i < 11; i++) made.push((await ask('POST', '/pair')).status)
+  assert.ok(made.includes(429), 'and new computers')
   console.log('relay ok')
 } finally {
   if (process.platform === 'win32') Bun.spawnSync(['taskkill', '/pid', String(dev.pid), '/t', '/f'], { stdout: 'ignore', stderr: 'ignore' })

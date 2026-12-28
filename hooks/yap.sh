@@ -8,6 +8,12 @@ in=$(cat)
 id=${YAP_SESSION:-$(printf '%s' "$in" | grep -o '"session_id" *: *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')}
 id=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9_-')
 c="$h/sessions/$id.cursor"
+# With yap down any program can take its port. yap leaves a question here as it starts, with the answer only it can give:
+# who answers something else gets neither the token nor what the session does.
+if [ -f "$h/hook" ]; then
+  read -r ask want <"$h/hook"
+  [ "$(curl -sf -m 2 "http://127.0.0.1:${YAP_PORT:-4170}/api/proof/$ask" 2>/dev/null)" = "{\"proof\":\"$want\"}" ] || exit 0
+fi
 ack=0
 [ -n "$id" ] && [ -f "$c" ] && ack=$(cat "$c")
 out=$(printf '%s' "$in" | curl -sf -m 2 -w '\n%header{x-yap-seq}' -H content-type:application/json \

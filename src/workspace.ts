@@ -43,6 +43,11 @@ const FETCH_TIMEOUT = 60_000
 /** Nobody is at the machine to answer a sign-in prompt, git's own or the credential manager's window. */
 const ASK_NOBODY = { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' }
 /** The hooks can live in the worktree (husky), where a sandboxed agent writes: its edit must not run outside its sandbox. */
+/**
+ * A clone can hold a folder that is a repository by itself, config and all, and git run in there would start the programs
+ * it names. Told this, git takes no repository for one that has no `.git`, which no clone can bring.
+ */
+const CAREFUL = ['-c', 'safe.bareRepository=explicit']
 const NO_HOOKS = ['-c', 'core.hooksPath=/dev/null']
 /** A remote's URL can carry a token, and this text goes to the web. */
 const bare = (log: string) => log.replace(/\/\/[^/@\s]+@/g, '//')
@@ -102,7 +107,7 @@ export class LocalWorkspace implements Workspace {
   /** Every git yap runs. In a worktree of yap's own no hook runs, as those too can lie in the tree, unless `hooks`. */
   private async run(cwd: string, args: string[], o: Io & { hooks?: boolean } = {}) {
     const pin = this.pin(cwd)
-    return sh(['git', ...(pin && !o.hooks ? NO_HOOKS : []), ...args], cwd, pin ? { ...o, env: { ...o.env, ...pin } } : o)
+    return sh(['git', ...CAREFUL, ...(pin && !o.hooks ? NO_HOOKS : []), ...args], cwd, pin ? { ...o, env: { ...o.env, ...pin } } : o)
   }
 
   private git = (cwd: string, ...args: string[]) => this.run(cwd, args)

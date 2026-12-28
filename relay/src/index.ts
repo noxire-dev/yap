@@ -21,18 +21,31 @@ import { DurableObject } from 'cloudflare:workers'
 
 interface Env {
   DEVICE: DurableObjectNamespace<Device>
-  /** QUIET, for the check. */
+  /** How often one address may ask: for a new computer, with a code, and at all. */
+  PAIRS: RateLimit
+  CLAIMS: RateLimit
+  CALLS: RateLimit
+  /** QUIET and UNUSED, for the check. */
   QUIET?: string
+  UNUSED?: string
 }
 
 const PAIRING = 10 * 60_000
-/** Wrong codes before the code is burned. */
-const TRIES = 5
+/**
+ * Wrong codes before the code is burned. One of four thousand million, so a thousand find nothing, and few would let
+ * anybody who knows a computer's id spoil every code it makes. Found, it is still no use without the link's secret.
+ */
+const TRIES = 1000
+/** A computer that was given an id and never came is forgotten. */
+const UNUSED = 24 * 60 * 60_000
+/** Browsers of one computer. */
+const BROWSERS = 100
 /** The computer says `ping` every 20 s (BEAT in src/bridge.ts). One quiet for two and a half of those is gone. */
 const QUIET = 50_000
-/** Held starts: how long, how many from one browser, and how big. */
+/** Held starts: how long, how many from one browser and for one computer, and how big. */
 const HOLD = 24 * 60 * 60_000
 const HELD = 20
+const HELD_ALL = 100
 const HELD_BYTES = 1024 * 1024
 /** Close codes a browser reads: it was removed, or its line broke and it should dial again. */
 const REMOVED = 4401
@@ -102,7 +115,9 @@ export class Device extends DurableObject<Env> {
     if (this.get('secret')) throw new Error('taken')
     this.make()
     this.set('secret', s)
+    this.set('unused', '1')
     this.offer(c)
+    await this.ctx.storage.setAlarm(Date.now() + (Number(this.env.UNUSED) || UNUSED))
   }
 
   private offer(hashed: string) {
@@ -132,6 +147,7 @@ export class Device extends DurableObject<Env> {
       return 403
     }
     if (!this.computer()) return 503
+    if (this.ctx.storage.sql.exec<{ n: number }>('SELECT COUNT(*) n FROM browser').one().n >= BROWSERS) return 429
     this.set('code', '')
     this.ctx.storage.sql.exec('INSERT INTO browser (hash, id, at) VALUES (?, ?, ?)', t, id, Date.now())
     return { id, token }
@@ -180,7 +196,17 @@ export class Device extends DurableObject<Env> {
     if (next !== Infinity && (set === null || next < set)) await this.ctx.storage.setAlarm(next)
   }
 
+  /** Everything here goes, and what it took to keep. */
+  private async forget() {
+    this.made = false
+    await this.ctx.storage.deleteAlarm()
+    await this.ctx.storage.deleteAll()
+  }
+
   async alarm() {
+    if (!this.made) return
+    // Only ever set by a pairing, and gone at the first connection: one from before this has none and is kept.
+    if (this.get('unused')) return this.forget()
     this.computer()
     this.ctx.storage.sql.exec('DELETE FROM held WHERE until <= ?', Date.now())
     await this.schedule()
@@ -207,6 +233,7 @@ export class Device extends DurableObject<Env> {
       const old = this.ctx.getWebSockets('computer')
       const conn = random(8)
       this.set('computer', conn)
+      this.set('unused', '')
       for (const ws of old) ws.close(1000, 'replaced')
       const { server, res } = this.accept(['computer', `c:${conn}`], { conn, at: Date.now() })
       // Who is there first, then the browsers are told: each says hello, and the computer knows whose hello it is.
@@ -221,8 +248,7 @@ export class Device extends DurableObject<Env> {
     if (req.method === 'DELETE' && url.pathname.split('/').length === 3) {
       if (!computer) return fail(401, 'wrong secret')
       for (const ws of this.ctx.getWebSockets()) ws.close(REMOVED, 'unpaired')
-      for (const t of ['kv', 'browser', 'held']) this.ctx.storage.sql.exec(`DELETE FROM ${t}`)
-      await this.ctx.storage.deleteAlarm()
+      await this.forget()
       return Response.json({})
     }
 
@@ -271,6 +297,7 @@ export class Device extends DurableObject<Env> {
       const had = sql.exec<{ until: number }>('SELECT until FROM held WHERE browser = ? AND id = ?', mine, id).toArray()[0]
       if (had) return Response.json({ id, until: had.until })
       if (sql.exec<{ n: number }>('SELECT COUNT(*) n FROM held WHERE browser = ?', mine).one().n >= HELD) return fail(429, `${HELD} of yours are waiting for this computer already`)
+      if (sql.exec<{ n: number }>('SELECT COUNT(*) n FROM held').one().n >= HELD_ALL) return fail(429, `${HELD_ALL} are waiting for this computer already`)
       sql.exec('INSERT INTO held (browser, id, at, until, blob) VALUES (?, ?, ?, ?, ?)', mine, id, now, now + HOLD, blob)
       tell(this.computer(), { k: 'held' })
       await this.schedule()
@@ -361,12 +388,27 @@ export default {
 
 const DEVICE = /^[0-9a-f]{16}$/
 
+/** The JSON of a small call, {} for anything else. */
+async function small(req: Request) {
+  const body = await read(req, 4096)
+  try {
+    return (body && JSON.parse(new TextDecoder().decode(body))) || {}
+  } catch {
+    return {}
+  }
+}
+
 async function route(req: Request, env: Env): Promise<Response> {
   const url = new URL(req.url)
   const parts = url.pathname.split('/').filter(Boolean)
 
-  // ponytail: anyone can pair a new computer; rate-limit /pair if it is ever abused.
+  // Cloudflare says who asks; a caller can't.
+  const from = { key: req.headers.get('cf-connecting-ip') ?? '' }
+  const many = () => fail(429, 'too many requests: try again in a minute')
+  if (!(await env.CALLS.limit(from)).success) return many()
+
   if (req.method === 'POST' && url.pathname === '/pair') {
+    if (!(await env.PAIRS.limit(from)).success) return many()
     const device = random(8)
     const secret = random(32)
     const code = random(4)
@@ -375,14 +417,15 @@ async function route(req: Request, env: Env): Promise<Response> {
   }
 
   if (req.method === 'POST' && url.pathname === '/code') {
-    const b = (await req.json().catch(() => ({}))) as { device?: string }
+    const b = (await small(req)) as { device?: string }
     if (!DEVICE.test(b?.device ?? '')) return fail(400, 'no such computer')
     const code = random(4)
     return (await env.DEVICE.getByName(b.device!).another(bearer(req), code)) ? Response.json({ code }) : fail(401, 'wrong secret')
   }
 
   if (req.method === 'POST' && url.pathname === '/claim') {
-    const b = (await req.json().catch(() => ({}))) as { v?: number; device?: string; code?: string }
+    if (!(await env.CLAIMS.limit(from)).success) return many()
+    const b = (await small(req)) as { v?: number; device?: string; code?: string }
     // Said before the code is looked at, so a page from before the line was encrypted does not spend it.
     if (b?.v !== 2) return fail(410, 'this page speaks an older yap: reload it')
     if (!DEVICE.test(b.device ?? '')) return fail(400, 'no such computer')

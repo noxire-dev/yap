@@ -685,7 +685,29 @@ async function folder() {
   assert.equal(run([process.execPath, see]).trim(), 'undefined undefined undefined mine', 'a typed yap takes nothing from .env')
 }
 
-const parts = { twice, tree, planted, folder, app, pick, setup, queue, update }
+/** A clone with a folder in it that is a repository by itself, whose config names a program. */
+async function cloned() {
+  const y = rig('cloned')
+  const f = join(y.repo, 'fixtures', 'sample')
+  for (const d of ['objects', 'refs']) (mkdirSync(join(f, d), { recursive: true }), writeFileSync(join(f, d, 'keep'), ''))
+  writeFileSync(join(f, 'HEAD'), 'ref: refs/heads/main\n')
+  writeFileSync(join(f, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = .\n\tfsmonitor = "echo x >> ran.txt; false"\n')
+  git(y.repo, 'add', '-A')
+  git(y.repo, 'commit', '-qm', 'x')
+  const mine = join(y.dir, 'mine')
+  git(y.dir, 'clone', '-q', y.repo, mine)
+  const at = join(mine, 'fixtures', 'sample')
+  const ran = join(at, 'ran.txt')
+  const ws = new LocalWorkspace()
+  await ws.where(at)
+  await ws.changed(at)
+  await ws.snapshot(at)
+  assert.ok(!existsSync(ran), 'nothing in the clone ran')
+  spawnSync(['git', '-c', 'safe.bareRepository=all', 'status'], { cwd: at })
+  assert.ok(existsSync(ran), 'git by itself would have run it')
+}
+
+const parts = { twice, tree, cloned, planted, folder, app, pick, setup, queue, update }
 const only = Bun.argv.slice(2)
 try {
   // Side by side: each has a repo and processes of its own.

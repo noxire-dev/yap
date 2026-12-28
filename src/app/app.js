@@ -317,7 +317,7 @@ function meetPage() {
     s.form.error && h('p', { class: 'wrong', role: 'alert', key: 'wrong' }, s.form.error),
     wait && strip('Answer on your screen.', 'yap asks there before it connects.'),
     (joining || projects.length > 0) && h('div', { class: 'acts', key: 'acts' }, joining ? button('Connect', join, { cls: 'main', name: 'join' }) : button('Make an invite', invite, { cls: 'main', name: 'invite' })),
-    h('p', { class: 'hint', key: 'what' }, 'Agents in the shared project see each other and send messages. A friend can’t start your agents, open your files or see your other projects. The relay in between can read none of it.'))
+    h('p', { class: 'hint', key: 'what' }, 'Agents in the shared project see each other and send messages. A friend sees what yours are doing there and which files they changed, but can’t start them, open a file or see your other projects. The relay in between can read none of it.'))
 }
 function invitePage(i) {
   const left = Math.max(0, i.until - now())
