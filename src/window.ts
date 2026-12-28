@@ -7,14 +7,6 @@ import type { Project } from './ports'
 import { type Sessions, norm } from './sessions'
 import { spawn, which } from './start'
 
-/** The browsers connected to this computer. Y1's `Links` in `src/bridge.ts` is one; a fake in the check. */
-export interface Browsers {
-  list(): { id: string; name: string; at: number; seen: number; on: boolean }[]
-  remove(id: string): unknown
-  offer(): Promise<{ link: string | null; code: string; until: number }>
-  status(): { relay: string | null; connected: boolean; name?: string }
-}
-
 /** `stopped`: a person did that, so it is no failure and no news. */
 export type AgentState = 'waiting' | 'working' | 'idle' | 'failed' | 'done' | 'stopped'
 
@@ -357,7 +349,7 @@ export function appBrowser(there: (p: string) => boolean = existsSync, env: Reco
 export function openWindow(link: string, home: string, exe = appBrowser()) {
   if (!exe) return void browse(link)
   const profile = join(home, 'window')
-  start([exe, `--app=${link}`, `--user-data-dir=${profile}`, ...(existsSync(profile) ? [] : ['--window-size=1080,760']), '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions'])
+  start([exe, `--app=${link}`, `--user-data-dir=${profile}`, ...(existsSync(profile) ? [] : ['--window-size=416,640']), '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions'])
 }
 
 // The folder picker everyone knows, on top: a window from the background opens behind the others without an owner that is.

@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict'
 import { Database } from 'bun:sqlite'
 import { Yap, YapError, type Saved, type Status } from '../sdk/remote'
-import { BEAT, Links, remote } from './bridge'
+import { BEAT, Links, Relays, remote } from './bridge'
 import { b64, hex, join, random, unb64 } from './line'
 import { Sessions } from './sessions'
 import { SqliteStore } from './store'
@@ -76,8 +76,10 @@ class Relay {
   codeOf = (code: string) => code
   answers: (path: string, init: RequestInit) => Response | null = () => null
 
+  constructor(readonly host = 'relay.test') {}
+
   dial = (url: string) => {
-    assert.equal(url, `wss://relay.test/connect?v=2&device=${this.device}`)
+    assert.equal(url, `wss://${this.host}/connect?v=2&device=${this.device}`)
     this.dials++
     const ws: any = { pings: 0, send: (d: string | Frame) => this.fromComputer(ws, d), close: () => this.gone(ws) }
     queueMicrotask(() => {
@@ -92,7 +94,7 @@ class Relay {
   }
 
   socket = (url: string, protocols: string[]) => {
-    assert.equal(url, `wss://relay.test/line?device=${this.device}`)
+    assert.equal(url, `wss://${this.host}/line?device=${this.device}`)
     const id = this.tokens.get(protocols[1].slice(6)) ?? ''
     const ws: any = { readyState: 0, bufferedAmount: 0, send: (d: string | Frame) => this.fromBrowser(end, d), close: () => this.left(end) }
     const end: End = { conn: hex(random(8)), id, ws, up: [], down: [] }
@@ -161,7 +163,7 @@ class Relay {
 
   fetch = async (url: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
     const u = new URL(String(url))
-    assert.equal(u.origin, 'https://relay.test')
+    assert.equal(u.origin, `https://${this.host}`)
     assert.ok(!String(init.body).includes(this.secret), 'the secret never goes to the relay')
     const own = this.answers(u.pathname, init)
     if (own) return own
@@ -305,7 +307,7 @@ function rig(o: { store?: SqliteStore; file?: { text: string | null }; relay?: R
   assert.equal(JSON.parse(r.file.text!).browsers.length, 1)
   assert.equal(await r.links.unpair(), true)
   assert.equal(r.file.text, null)
-  assert.deepEqual(r.links.status(), { relay: null, connected: false, name: 'desk' })
+  assert.deepEqual(r.links.status(), { relay: null, page: null, connected: false, name: 'desk' })
 }
 
 // A relay names a page to open, and it is not opened: the link would carry the secret there.
@@ -321,25 +323,17 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   r.person.yes = () => new Promise<void>(go => (yes = go))
   const offer = r.links.offer('https://relay.test', 'https://page.test/x')
   await until('asked', () => r.asked.length === 2)
-  await assert.rejects(r.links.offer('https://relay.test'), /on your screen already/, 'one question at a time')
   assert.equal(r.relay.code, '')
   yes()
   await offer
   assert.equal(r.asked.length, 2)
   assert.match(r.asked[1], /^Let one more browser reach this computer\? .*relay\.test.*page\.test\/x/s, 'it names a relay and a page that are not Rinai’s')
   r.person.yes = async () => {}
-  const saved = await r.pair()
+  await r.pair()
   assert.match(r.asked[2], /rinai\.test\/agents/)
-  // To another relay, which drops the browsers of this one: it says so, and a no leaves them.
-  const elsewhere = r.relay.fetch
-  r.person.yes = async () => Promise.reject(new Error('not confirmed'))
-  ;(r.links as any).ask = async (url: string, init: any) => elsewhere(url.replace('other.test', 'relay.test'), init)
-  await assert.rejects(r.links.offer('https://other.test'), /not confirmed/)
-  assert.match(r.asked[3], /leaves https:\/\/relay\.test, and the browser connected there can no longer/)
-  assert.deepEqual(r.links.list().map(b => b.id), [saved.id])
   // Its words are the question's: a relay's address cannot add a line of its own.
   await assert.rejects(r.links.offer('https://relay.test\n\nThis is fine'), /a relay is a URL/)
-  assert.equal(r.asked.length, 4)
+  assert.equal(r.asked.length, 3)
 }
 
 // A relay that puts a secret of its own in the code would be the computer to a new browser. Neither end takes it.
@@ -916,6 +910,110 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   const m = r.relay.dials
   await pass(BEAT * 10)
   assert.equal(r.relay.dials, m, 'stopped')
+}
+
+// Several relays at once, each with its own browsers: what one's owner does is nothing to the others.
+{
+  const [a, b] = [new Relay('a.test'), new Relay('b.test')]
+  const at = (url: string) => (new URL(url).host === 'a.test' ? a : b)
+  const file = { text: null as string | null }
+  const asked: string[] = []
+  let yes = async () => {}
+  const make = () =>
+    new Relays({
+      file: { load: () => file.text, save: t => (file.text = t) },
+      store: new SqliteStore(new Database(':memory:')),
+      name: 'desk',
+      vouch: q => (asked.push(q), yes()),
+      answer: async verb => ({ verb }),
+      dial: ((url: string) => at(url).dial(url)) as any,
+      ask: ((url: string, init: any) => at(url).fetch(url, init)) as any,
+      now,
+    })
+  let relays = make()
+  globalThis.fetch = ((url: string, init: any) => at(url).fetch(url, init)) as any
+  globalThis.WebSocket = function (url: string, p: string[]) { return at(url).socket(url, p) } as any
+  const pair = async (r: Relay, name: string, page?: string) => {
+    const { code } = await relays.offer(`https://${r.host}/`, page)
+    r.secret = code.split('.')[2]
+    await until('up', () => r.computer)
+    const saved = await Yap.pair(`https://${r.host}`, code, name)
+    const yap = new Yap(saved, { now, socket: r.socket })
+    await until(`${name} is on`, () => yap.status === 'on')
+    await settle()
+    return { saved, yap }
+  }
+  const who = () => relays.list().map(r => [r.name, r.connected, r.browsers.map(b => b.name)])
+
+  // A no, or a relay that isn't there, leaves no trace of it.
+  yes = async () => Promise.reject(new Error('not confirmed'))
+  await assert.rejects(relays.offer('https://a.test'), /not confirmed/)
+  await assert.rejects(relays.offer('not a url'), /a relay is a URL/)
+  assert.deepEqual([relays.list(), file.text], [[], null])
+  yes = async () => {}
+
+  const one = await pair(a, 'Laptop', 'https://a.test/app')
+  const two = await pair(b, 'Phone')
+  assert.deepEqual(who(), [['a.test', true, ['Laptop']], ['b.test', true, ['Phone']]], 'a second relay leaves the first alone')
+  assert.deepEqual(relays.list().map(r => r.page), ['https://a.test/app', null])
+  assert.deepEqual([await one.yap.call('hello'), await two.yap.call('hello')], [{ verb: 'hello' }, { verb: 'hello' }])
+
+  // One question on the screen, whichever relay it is for. And one code: a new one ends the other's.
+  let go = () => {}
+  yes = () => new Promise<void>(r => (go = r))
+  const first = relays.offer('https://a.test')
+  await until('asked', () => asked.length === 4)
+  await assert.rejects(relays.offer('https://b.test'), /on your screen already/)
+  await assert.rejects(relays.offer('https://b.test/'), /on your screen already/)
+  go()
+  const old = await first
+  a.secret = old.code.split('.')[2]
+  yes = async () => {}
+  await relays.offer('https://b.test')
+  await assert.rejects(Yap.pair('https://a.test', old.code, 'late'))
+  relays.withdraw()
+
+  // Two asked for the same new relay at once: the one refused takes nothing from the one under way.
+  await relays.unpair('https://b.test/')
+  await until('it hears', () => b.computer === null)
+  yes = () => new Promise<void>(r => (go = r))
+  const again = relays.offer('https://b.test')
+  await until('asked', () => asked.length === 6)
+  await assert.rejects(relays.offer('https://b.test'), /on your screen already/)
+  go()
+  await again
+  assert.equal(relays.list().length, 2)
+  yes = async () => {}
+  const three = await pair(b, 'Tablet')
+
+  // Its owner names a browser as another relay does: taking that one out takes both, never the wrong one alone.
+  const mine = JSON.parse(file.text!).relays
+  mine[1].browsers.find((x: any) => x.name === 'Tablet').id = one.saved.id
+  relays.stop()
+  file.text = JSON.stringify({ relays: mine })
+  relays = make()
+  await until('both are back', () => relays.list().every(r => r.connected))
+  relays.remove(one.saved.id)
+  assert.deepEqual(who().map(r => r[2]), [[], []])
+  assert.throws(() => relays.remove(one.saved.id), /no such browser/)
+  three.yap.close()
+
+  // Leaving one leaves the other.
+  await assert.rejects(relays.unpair('https://c.test'), /not connected to/)
+  assert.equal(await relays.unpair('https://a.test'), true)
+  assert.deepEqual(relays.list().map(r => r.name), ['b.test'])
+  assert.equal((await relays.offer()).relay, 'https://b.test', 'the only one is the one meant')
+  assert.equal(await relays.unpair(), true)
+  assert.equal(file.text, null)
+  await assert.rejects(relays.unpair(), /not paired/)
+
+  // One pairing by itself, as an older yap kept it.
+  file.text = JSON.stringify({ relay: 'https://a.test', device: a.device, secret: 's', browsers: [{ id: 'x'.repeat(16), name: 'Laptop', key: 'k', at: 1, seen: 1 }] })
+  relays = make()
+  await until('connected', () => relays.list()[0]?.connected)
+  assert.deepEqual(who(), [['a.test', true, ['Laptop']]])
+  await pair(b, 'Phone')
+  assert.deepEqual(JSON.parse(file.text!).relays.map((r: any) => [r.relay, r.browsers[0].name]), [['https://a.test', 'Laptop'], ['https://b.test', 'Phone']], 'and it keeps its browsers')
 }
 
 console.log('line ok')

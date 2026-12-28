@@ -328,7 +328,7 @@ interface Socket {
 }
 
 /**
- * The browsers paired with this computer: who they are, what they ask, what they watch and what they left for later.
+ * The browsers paired with this computer through one relay: who they are, what they ask, what they watch and what they left for later.
  * Nothing here trusts the relay. It is told who connects, and what it says is only ever a reason to answer less.
  */
 export class Links {
@@ -347,8 +347,6 @@ export class Links {
   private later: Later
   private now: () => number
   private ask: ReturnType<typeof careful>
-  /** The question on the desktop is open. */
-  private asking = false
   /** A start that will not open is worth one line in the log, however many the relay brings. */
   private said = false
 
@@ -417,7 +415,7 @@ export class Links {
   // What the window and the command line ask.
 
   status() {
-    return { relay: this.paired?.relay ?? null, connected: !!this.bridge?.connected, name: this.o.name }
+    return { relay: this.paired?.relay ?? null, page: this.paired ? (this.paired.page ?? PAGES[this.paired.relay] ?? null) : null, connected: !!this.bridge?.connected, name: this.o.name }
   }
 
   list() {
@@ -430,21 +428,15 @@ export class Links {
    * here can ask for one. It works once, for ten minutes, and a new one replaces it.
    */
   async offer(relay?: string, page?: string): Promise<{ link: string | null; code: string; until: number }> {
-    relay = (relay || this.paired?.relay || RINAI).replace(/\/$/, '')
+    relay = trim(relay || this.paired?.relay || RINAI)
     if (!/^https?:\/\/[^\s"#]+$/.test(relay)) throw new Error('a relay is a URL, like https://relay.example.com')
     if (page && !/^https?:\/\/[^\s"#]+$/.test(page)) throw new Error('a page is a URL, like https://example.com/agents')
     const taken = this.taken
     const there = await this.ask(`${relay}/`).catch(() => null)
     if (!there || there.status >= 500) throw away(relay)
     const about = (await there.json().catch(() => null)) as { protocol?: string; version?: number } | null
-    if (about?.protocol !== 'yap' || !(about.version! >= 2)) throw new Error(`${relay} is not a relay this yap can use: it needs the one in relay/ from this version or later`)
-    if (this.asking) throw oops(409, 'yap is asking about a browser on your screen already: answer that first')
-    this.asking = true
-    try {
-      await this.o.vouch(this.question(relay, page))
-    } finally {
-      this.asking = false
-    }
+    if (about?.protocol !== 'yap' || !(about.version! >= 2)) throw new Error(`${relay} is not a relay this yap can use. If it should be one, it may need an update.`)
+    await this.o.vouch(this.question(relay, page))
     const cancelled = () => {
       if (this.taken !== taken) throw oops(409, 'You cancelled this code.')
     }
@@ -452,8 +444,8 @@ export class Links {
     const { code, ...pairing } = await pair(relay, this.paired, this.ask)
     cancelled()
     const had = this.paired
-    // The same computer at the same relay keeps its browsers. Anywhere else none of them could reach it.
-    const stays = had?.relay === relay && had.device === pairing.device
+    // The same computer keeps its browsers. As a new one, unpaired at the relay meanwhile, none of them could reach it.
+    const stays = had?.device === pairing.device
     this.paired = {
       ...pairing,
       page: page ?? (stays ? had.page : undefined),
@@ -476,15 +468,12 @@ export class Links {
   }
 
   private question(relay: string, page?: string) {
-    const [had, n] = [this.paired, this.list().length]
-    const moves = had && had.relay !== relay
     // The page is handed the link, so one that is not Rinai's is named, whoever chose it and whenever.
-    const opens = page ?? (moves ? undefined : had?.page)
+    const opens = page ?? this.paired?.page
     return [
       'Let one more browser reach this computer? It can start agents in your projects and talk to them as you.',
       ...(relay === RINAI ? [] : [`It connects through ${relay}.`]),
       ...(opens ? [`The page that connects it: ${opens}`] : []),
-      ...(moves && n ? [`This leaves ${had.relay}, and ${n === 1 ? 'the browser' : `the ${n} browsers`} connected there can no longer reach this computer.`] : []),
     ].join('\n\n')
   }
 
@@ -778,6 +767,121 @@ export class Links {
     // One good for longer than its answer is kept could be run again after that.
     if (!(held.until > this.now() && held.until <= this.now() + KEEP)) return
     await this.once(browser, id, 'chat', held.body)
+  }
+}
+
+const trim = (relay: string) => relay.trim().replace(/\/+$/, '')
+
+/** One app this computer is connected to, as the window and the command line show it. */
+export interface Connection {
+  relay: string
+  /** As a person knows it: `Rinai`, or the relay's host. */
+  name: string
+  /** The app's page, when it has one. */
+  page: string | null
+  connected: boolean
+  browsers: ReturnType<Links['list']>
+}
+
+/**
+ * Every relay this computer is connected to, each with a `Links` of its own: whoever owns one can say nothing about
+ * another's browsers, and trouble at one is no trouble at the rest. ~/.yap/bridge.json holds them as `{ relays }`; one
+ * pairing by itself, as yap kept it before, is read as the only one.
+ */
+export class Relays {
+  /** `making`: offers under way, which keep a relay here before it is paired. */
+  private all: { relay: string; kept: string | null; making: number; links: Links }[] = []
+  /** The question on the desktop is open. */
+  private asking = false
+
+  constructor(private o: ConstructorParameters<typeof Links>[0]) {
+    let had: { relay?: unknown }[] = []
+    try {
+      const saved = JSON.parse(o.file.load() ?? 'null')
+      had = Array.isArray(saved?.relays) ? saved.relays : saved ? [saved] : []
+    } catch (e) {
+      console.error('the pairings could not be read:', e)
+    }
+    for (const p of had) if (typeof p?.relay === 'string') this.add(p.relay, JSON.stringify(p))
+  }
+
+  private add(relay: string, kept: string | null) {
+    const one = { relay, kept, making: 0 } as (typeof this.all)[number]
+    this.all.push(one)
+    one.links = new Links({
+      ...this.o,
+      file: { load: () => one.kept, save: text => ((one.kept = text), this.save()) },
+      vouch: async q => {
+        if (this.asking) throw oops(409, 'yap is asking about a browser on your screen already: answer that first')
+        this.asking = true
+        try {
+          await this.o.vouch(q)
+        } finally {
+          this.asking = false
+        }
+      },
+    })
+    return one
+  }
+
+  private save() {
+    const kept = this.all.flatMap(r => r.kept ?? [])
+    this.o.file.save(kept.length ? `{"relays":[${kept.join(',')}]}` : null)
+  }
+
+  private paired = () => this.all.filter(r => r.kept)
+
+  private find(relay: string) {
+    const one = this.paired().find(r => r.relay === trim(relay))
+    if (!one) throw oops(404, `this computer is not connected to ${relay}`)
+    return one
+  }
+
+  list(): Connection[] {
+    return this.paired().map(({ relay, links }) => {
+      const { page, connected } = links.status()
+      return { relay, name: named(relay), page, connected, browsers: links.list() }
+    })
+  }
+
+  /** A link for one more browser, through `relay`: the only one there is, or Rinai's, when none is named. It ends the link that was out. */
+  async offer(relay?: string, page?: string) {
+    const here = this.paired()
+    const at = trim(relay || (here.length === 1 ? here[0].relay : RINAI))
+    const one = this.all.find(r => r.relay === at) ?? this.add(at, null)
+    one.making++
+    try {
+      const offer = await one.links.offer(at, page)
+      for (const r of this.all) if (r !== one) r.links.withdraw()
+      return { ...offer, relay: at, name: named(at) }
+    } finally {
+      // It came to nothing: no trace of it stays.
+      if (!--one.making && !one.kept) this.all = this.all.filter(r => r !== one)
+    }
+  }
+
+  withdraw() {
+    for (const r of this.all) r.links.withdraw()
+  }
+
+  /** Out at every relay that calls a browser that: the ids are the relays' own, so two may share one. */
+  remove(id: string) {
+    const theirs = this.paired().filter(r => r.links.list().some(b => b.id === id))
+    if (!theirs.length) throw oops(404, 'no such browser')
+    for (const r of theirs) r.links.remove(id)
+  }
+
+  /** Leaves one relay, or all of them. False when one could not be told. */
+  async unpair(relay?: string) {
+    const gone = relay ? [this.find(relay)] : this.paired()
+    if (!gone.length) throw new Error('this computer is not paired')
+    const told = await Promise.all(gone.map(r => r.links.unpair()))
+    this.all = this.all.filter(r => !gone.includes(r))
+    return told.every(Boolean)
+  }
+
+  stop() {
+    for (const r of this.all) r.links.stop()
   }
 }
 type Answered = { answer: unknown } | { error: string; status: number }

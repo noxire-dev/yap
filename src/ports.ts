@@ -116,6 +116,10 @@ export interface Store {
   saveAnswer(browser: string, id: string, at: number, data: string | null): void
   dropAnswers(before: number): void
   /** Messages sessions left for the user, each an opaque JSON blob, oldest first. */
+  /** What sessions told each other and the person, oldest first. */
+  said(): string[]
+  /** Adds one and lets go of all but the last `keep`. */
+  saveSaid(data: string, keep: number): void
   userMessages(): string[]
   /** Adds one and drops all but the newest `keep`. */
   saveUserMessage(id: string, data: string, keep: number): void

@@ -305,12 +305,15 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
   over a restart too, and until the token changes. It keeps the key for its own port and signs each call with it
   (`x-yap-page`, or `?page=` for the stream). A signed call is for one method and path, good for a minute, and opens
   `/api/*` only, never `/yap/*` or the hooks.
-- `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, line: { relay, connected }, browsers,
-  agents, projects, settings, login, tray }`. An agent is `{ id, kind, name, project, state, doing, task, at, asks }`:
+- `GET /api/app` answers all it shows: `{ version, startedAt, pid, name, system, relays, agents, projects, settings, login, tray }`.
+  A relay is `{ relay, name, page, connected, browsers }`. An agent is `{ id, kind, name, project, state, doing, task, at, asks }`:
   `kind` is `chat` (from a browser or the window), `spawn` or `session` (in a terminal); `state` is `waiting`, `failed`,
   `working`, `idle`, then `done` and `stopped` together, the longest wait first; `at` is when it got there; `asks` its open
   questions to the user. `stopped`: a person stopped it. That is no failure and no news, so the icon says nothing. One that
   ended leaves the list after a day. `GET /api/stream` pings when it changed.
+- `GET /api/said` answers the last 200 things said here, newest first: `{ at, project, from, to, kind, text }`. `kind` is
+  `say`, `question` or `blocker`, or `start` and `end`, a background session's brief and last word. `from` and `to` are
+  names as they were then, `you` the person; `text` is cut at 2000 characters.
 - `GET /api/agents/<kind>/<id>?after=<n>` reads one: its `events` after `n`, `branch`, `pr`, `files`, and what `can` be
   done with it. A spawn's events have what the person said to it meanwhile as `you`; one that was stopped ends with an
   `error` event whose text is `stopped`, of a chat or a spawn. `POST …/say` (`text`, and `re` to answer a question),
@@ -322,7 +325,9 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
 - `GET /api/agents/options` answers `{ agents }`, the list `hello` has. `POST /api/agents { project, text, agent?, model?,
   effort?, plan? }` starts one, `project` being the name, and answers `{ kind: "chat", id }`: a chat with edits, in a
   worktree of its own. Without `agent` it is the first of the list.
-- `POST /api/browsers/offer` and `/open`, `DELETE /api/browsers/<id>`, `PATCH /api/settings` (`spawns`, `notify`,
+- `GET /api/bridge` answers `{ name, relays }`; `DELETE /api/bridge { relay? }` leaves one relay, or all, and answers
+  `{ told }`: whether each heard it.
+- `POST /api/browsers/offer { relay?, page? }` (which answers with the `relay` and its `name` too) and `/open`, `DELETE /api/browsers/<id>`, `PATCH /api/settings` (`spawns`, `notify`,
   `awake`, `login`), `POST /api/projects/pick` (the computer's own folder box), `PATCH /api/projects/<id>`.
   `DELETE /api/browsers/offer` ends the code that is out, or about to be. A code lives in memory: one made before
   `startedAt` is dead.
@@ -331,8 +336,9 @@ nothing. Progress goes back as it already does: claimed, commented, In review or
   `init: true` makes both). `POST /api/projects/forget { name }` removes one and stops the chats and spawns working in it;
   the question on the screen says how many, and the answer has it as `stopped`. Sessions in a terminal go on.
 
-What was typed and not sent stays: over a look elsewhere, a restart of yap, a start that was refused, and an agent that
-left meanwhile. The page remembers the last agent, model and project one was started with, in that window.
+The page shows one thing at a time: that nobody needs you, or one question, the longest wait first. It starts no agents
+and follows none: those are in the tools they run in. What was typed and not sent stays, over a look elsewhere and a
+restart of yap.
 
 `/app?demo=<scene>` draws it without a daemon's data, for pictures; the scenes are listed in `src/app/demo.js`.
 
@@ -349,6 +355,10 @@ What the relay's owner can still do: refuse service, delay, see who connects and
 starts late, in another order or not at all, and run one whose browser cancelled it, as long as it is still good.
 The page itself is trusted: whoever serves it has the browser's key.
 
+A computer may be connected to any number of relays, each with a computer id, a secret and browsers of its own, so the
+owner of one can say nothing about another's. One pairing code is out at a time. [apps.md](apps.md) is the short way in
+for someone building an app.
+
 ### Pairing
 
 1. `yap pair [<relay> [<page>]]` (Rinai's, `https://yap.rinai.dev`, when none is named) asks the relay for an id, a
@@ -361,10 +371,11 @@ The page itself is trusted: whoever serves it has the browser's key.
    the browser to their computer. It trades the device and code for an id and a token (`POST /claim`), and meets the
    computer on the line (below) with the link secret, which the relay never sees. A link works once, within ten minutes;
    the relay burns its code at five wrong guesses.
-3. `yap bridge` lists the browsers, `yap unpair <id>` removes one and `yap unpair` all of them. The computer forgets the
+3. `yap bridge` lists the relays and their browsers, `yap unpair <id>` removes a browser, `yap unpair <relay>` leaves a
+   relay and `yap unpair` all of them. The computer forgets the
    key first, so a removed browser is out whether or not the relay hears of it.
 
-The pairing and the browsers' keys are in `~/.yap/bridge.json`, readable by this user only. A browser from before the
+The pairings and the browsers' keys are in `~/.yap/bridge.json`, `{ relays: […] }`, readable by this user only. A browser from before the
 line was encrypted has no key: the relay tells it to pair again (410).
 
 On Windows, pairing also starts yap at login (a value named `yap` under the user's `Run` key), because a page can only

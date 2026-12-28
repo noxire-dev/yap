@@ -81,9 +81,9 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`). |
-| `yap pair [<relay> [<page>]]` / `yap unpair [<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default), take that back for all of them or one, or check the line and list them. |
+| `yap pair [<relay> [<page>]]` / `yap unpair [<relay>\|<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default, and as many relays at once as you like), take that back for everything, one relay or one browser, or list them. |
 | `yap startup [on\|off]` | Whether yap starts when you log in (Windows). `yap pair` turns it on. |
-| `yap app [<agent>]` | yap's window: every agent on this computer, the ones waiting for your answer first, a button to start one, your projects, the connected browsers and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
+| `yap app [<agent>\|settings]` | yap's window: small, and for one thing. It says that nobody needs you, or shows one agent's question to answer. Behind it: what the agents said to each other, the apps you are connected to, your projects and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
 | `yap tray` / `yap quit` | yap's icon by the clock (Windows): it starts yap, brings it back when it stops, and says when an agent needs you. Quit ends both; it takes `--yes` while agents are working. |
 | `yap note <text>` / `yap notes` | Pin a note on this repo's board, or read it. `--replaces <id>` takes the note it supersedes down in the same step, `-d <id>` takes one down. |
 | `yap help` | Every command; `yap <command> --help` prints the lines about one. An unknown command is one line and exit 1. |
@@ -188,8 +188,12 @@ Cloudflare Worker: Rinai runs one, and `cd relay && bun install && bunx wrangler
 yap pair                                       # opens Rinai with a one-time code; run it again for another browser
 yap pair https://yap-relay.<you>.workers.dev   # or through your own relay
 yap bridge                                     # paired, and connected? which browsers?
-yap unpair [<id>]                              # disconnects every browser, or that one
+yap unpair [<relay>|<id>]                      # disconnects everything, or one relay, or one browser
 ```
+
+A computer can be connected to several relays at once, and what happens at one is nothing to the others. The window has
+the same under Settings: connect an app, see whether its line is up and which browsers use it, disconnect it. To build an
+app of your own on this, start at [docs/apps.md](docs/apps.md).
 
 The line comes back by itself after sleep, a network change or a relay deploy, and on Windows yap starts when you log
 in once you have paired (`yap startup off` stops that).

@@ -83,18 +83,3 @@ export function patch(parent, next) {
     gone.remove()
   }
 }
-
-const still = matchMedia('(prefers-reduced-motion: reduce)')
-
-/** Runs `draw`, then slides every [data-slide] that ended up elsewhere from where it was. */
-export function sliding(root, draw) {
-  const spots = () => new Map([...root.querySelectorAll('[data-slide]')].map(el => [el, el.getBoundingClientRect().top]))
-  const before = spots()
-  draw()
-  if (still.matches || !before.size) return
-  for (const [el, top] of spots()) {
-    const was = before.get(el)
-    if (was === undefined) el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' })
-    else if (Math.abs(was - top) > 1) el.animate([{ transform: `translateY(${was - top}px)` }, { transform: 'none' }], { duration: 220, easing: 'cubic-bezier(.16,1,.3,1)' })
-  }
-}

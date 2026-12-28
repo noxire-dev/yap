@@ -1363,6 +1363,12 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.deepEqual(one.log.map((l: any) => [l.n, l.line]), [[2, 'Edit README.md']])
   assert.deepEqual(((await local(reg)('spawns', { cwd: '/repo', id: sp })) as any[])[0].log.length, 2)
   assert.deepEqual(new Sessions(ws, store, () => now).inbox().map(x => x.kind), ['question', 'spawn'], 'kept across a restart')
+  // What was said, whoever to, newest first, for the person to read back: the brief and the last word of a background one too.
+  const said = new Sessions(ws, store, () => now).said()
+  assert.deepEqual(said.slice(0, 2).map(x => [x.from, x.to, x.kind, x.text, x.project]), [[sp, ['you'], 'end', 'tidied', 'repo'], ['you', [sp], 'start', 'tidy the README', 'repo']])
+  const more = said.find(x => x.text === 'one more thing')!
+  assert.deepEqual([more.from, more.to, more.kind], ['you', ['auth'], 'say'])
+  assert.ok(said.some(x => x.kind === 'question' && x.to[0] === 'you' && x.from !== 'you'))
 }
 
 // YAP without the hooks: plain verbs, plain answers.

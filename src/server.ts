@@ -9,7 +9,7 @@ import { Rinai } from './rinai'
 import { PROTOCOL, Sessions } from './sessions'
 import { ALL, events, local } from './wire'
 import { SqliteStore } from './store'
-import { Links, remote } from './bridge'
+import { Relays, remote } from './bridge'
 import { Chats } from './chat'
 import { Dialog } from './dialog'
 import { AnyPanes, Herdr, HerdrCore } from './herdr'
@@ -89,7 +89,7 @@ void chats.agents()
 if (process.platform !== 'win32') for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => process.exit(0))
 const answerRemote = remote(sessions, () => store.projects(), chats)
 const answerLocal = local(sessions)
-const browsers = new Links({
+const relays = new Relays({
   file: {
     load: () => (existsSync(pairingFile) ? readFileSync(pairingFile, 'utf8') : null),
     // Whole or not at all: it holds the browsers' keys.
@@ -271,9 +271,8 @@ server.reload({
       return new Response(null, { status: 303, headers: { location: to, 'referrer-policy': 'no-referrer', 'cache-control': 'no-store' } })
     },
     '/api/app': api(() => {
-      const { relay, connected, name } = browsers.status()
       return {
-        version, startedAt, pid: process.pid, name: name || computer(), line: { relay, connected }, browsers: browsers.list(), agents: desk.agents(),
+        version, startedAt, pid: process.pid, name: computer(), relays: relays.list(), agents: desk.agents(),
         projects: store.projects().map(p => ({ setup: '', dev: '', ...p })), settings: settings(), login: startsAtLogin(), tray: trayOn(),
         // What this computer can't do, the window doesn't offer.
         system: process.platform,
@@ -287,6 +286,8 @@ server.reload({
         return { url: `${url}/app#ticket=${doors.ticket()}${agent}` }
       }, true),
     },
+    // What the agents said to each other and to the person, newest first.
+    '/api/said': { GET: api(() => sessions.said()) },
     // What can be started here, as a browser's `hello` has it, and starting one.
     '/api/agents/options': { GET: api(async () => ({ agents: await chats.agents() })) },
     '/api/agents': { POST: api((_, b) => desk.start(b)) },
@@ -308,18 +309,18 @@ server.reload({
     '/api/browsers/offer': {
       // `open`: in the browser this person uses, which the window may not be.
       POST: api(async (_, b) => {
-        const offer = await browsers.offer(b.relay ? String(b.relay) : undefined, b.page ? String(b.page) : undefined)
+        const offer = await relays.offer(b.relay ? String(b.relay) : undefined, b.page ? String(b.page) : undefined)
         if (b.open === true && offer.link) browse(hop(offer.link))
         offered = offer
         // `open`: the link for a command line, good for a minute.
         return { ...offer, open: offer.link && hop(offer.link) }
       }),
       DELETE: api(() => {
-        browsers.withdraw()
+        relays.withdraw()
         offered = undefined
       }),
     },
-    '/api/browsers/:id': { DELETE: api(async req => void (await browsers.remove(req.params.id))) },
+    '/api/browsers/:id': { DELETE: api(async req => void (relays.remove(req.params.id))) },
     '/api/settings': {
       GET: api(() => settings()),
       PATCH: api((_, b) => {
@@ -337,9 +338,9 @@ server.reload({
     },
 
     '/api/bridge': {
-      GET: api(() => ({ ...browsers.status(), browsers: browsers.list() })),
-      // `told`: the relay heard it too.
-      DELETE: api(async () => ({ told: await browsers.unpair() })),
+      GET: api(() => ({ name: computer(), relays: relays.list() })),
+      // `relay`: that one only. `told`: the relay heard it too.
+      DELETE: api(async (_, b) => ({ told: await relays.unpair(b.relay ? String(b.relay) : undefined) })),
     },
     '/api/notes': {
       GET: api(req => sessions.notes(new URL(req.url).searchParams.get('cwd') ?? '')),

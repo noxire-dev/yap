@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+import type { Connection } from './bridge'
 import './clean' // first: what the others read is right after it
 import { existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { randomBytes } from 'node:crypto'
@@ -11,6 +12,8 @@ import { login } from './startup'
 import { build as buildTray, busy, chatting, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
 import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
+
+type Bridge = { relays: Connection[] }
 
 const USAGE = `yap                 open the board (starts the daemon if it isn't running)
 yap app [<agent>]   open yap's window: every agent, project and connected browser; with an agent's id, at that one
@@ -47,8 +50,8 @@ yap pair [<relay> [<page>]]  let one more browser reach this machine, through Ri
 yap startup [on|off]  whether yap starts when you log in (Windows)
 yap tray             put yap's icon by the clock (Windows). It starts yap, and brings it back if it stops
 yap quit [--yes]     end yap and its icon; --yes also while agents are working
-yap unpair [<id>]    disconnect every browser, or the one with that id, and forget their keys
-yap bridge           whether this machine is paired and connected, and its browsers
+yap unpair [<relay>|<id>]  disconnect everything, or one relay, or the browser with that id, and forget the keys
+yap bridge           the relays this machine is connected to, and the browsers on each
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
                     takes the note it supersedes down in the same step, -d <id> takes one down
 yap notes           this repo's board
@@ -587,14 +590,9 @@ try {
     await daemon()
     // Said once it is clear that yap waits for the person and not for the relay.
     const waits = setTimeout(() => console.error('yap asks on your screen whether to let a browser in. Answer there, within two minutes.'), 1500)
-    const { link, open, code, until } = await api.send('POST', '/api/browsers/offer', { relay: rest[0], page: rest[1] }).finally(() => clearTimeout(waits))
+    const { link, open, code, until, relay } = await api.send('POST', '/api/browsers/offer', { relay: rest[0], page: rest[1] }).finally(() => clearTimeout(waits))
     let up = false
-    let relay = ''
-    for (let i = 0; i < 50 && !up; i++) {
-      const s = await api.get<{ relay: string; connected: boolean }>('/api/bridge')
-      relay = s.relay
-      if (!(up = s.connected)) await Bun.sleep(100)
-    }
+    for (let i = 0; i < 50 && !up; i++) if (!(up = (await api.get<Bridge>('/api/bridge')).relays.some(r => r.relay === relay && r.connected))) await Bun.sleep(100)
     // A daemon with a home of its own is somebody's experiment, not what this person wants at login.
     const atLogin = !process.env.YAP_HOME && !!login()?.set(loginCommand())
     if (atLogin) await tray()
@@ -616,24 +614,27 @@ try {
     console.log(l.get() ? 'yap starts when you log in' : 'yap does not start when you log in. `yap startup on` makes it')
   } else if (cmd === 'unpair') {
     await daemon()
-    if (rest[0]) {
-      const { browsers } = await api.get<{ browsers: { id: string; name: string }[] }>('/api/bridge')
-      const hit = browsers.filter(b => b.id.startsWith(rest[0]))
-      if (hit.length !== 1) throw new Error(hit.length ? `${rest[0]} fits more than one browser` : `no browser ${rest[0]}; \`yap bridge\` lists them`)
+    const { relays } = await api.get<Bridge>('/api/bridge')
+    const want = rest[0]?.replace(/\/+$/, '').toLowerCase()
+    const relay = want && relays.find(r => [r.relay, r.name.toLowerCase(), new URL(r.relay).host].includes(want))
+    if (want && !relay) {
+      const hit = relays.flatMap(r => r.browsers).filter(b => b.id.startsWith(want))
+      if (hit.length !== 1) throw new Error(hit.length ? `${rest[0]} fits more than one browser` : `no relay or browser ${rest[0]}; \`yap bridge\` lists them`)
       await api.send('DELETE', `/api/browsers/${hit[0].id}`)
       console.log(`${hit[0].name} is no longer connected`)
     } else {
-      const { told } = await api.send('DELETE', '/api/bridge')
-      console.log(told ? 'unpaired: no browser reaches this computer any more' : "unpaired here, so no browser reaches this computer any more. The relay couldn't be told, and still has its id and what browsers left for later, sealed")
+      const { told } = await api.send('DELETE', '/api/bridge', relay ? { relay: relay.relay } : {})
+      const out = relay ? `disconnected from ${relay.name}` : 'unpaired: no browser reaches this computer any more'
+      console.log(told ? out : `${out}. ${relay || relays.length === 1 ? 'The relay' : 'A relay'} couldn't be told, and still has its id and what browsers left for later, sealed`)
     }
   } else if (cmd === 'bridge') {
     if (!(await running())) throw new Error('the daemon is not running')
-    const b = await api.get<{ relay: string | null; connected: boolean; browsers: { id: string; name: string; seen: number; on: boolean }[] }>('/api/bridge')
-    if (!b.relay) console.log('not paired. `yap pair` connects a browser')
-    else
-      console.log(
-        [`paired with ${b.relay}, ${b.connected ? 'connected' : 'not connected right now'}`, ...(b.browsers.length ? b.browsers.map(x => `  ${x.id.slice(0, 8)}  ${x.name}, ${x.on ? 'connected' : `last here ${ago(x.seen)}`}`) : ['no browser is connected to this computer yet; `yap pair` connects one'])].join('\n'),
-      )
+    const { relays } = await api.get<Bridge>('/api/bridge')
+    const show = (r: Bridge['relays'][number]) => [
+      `${r.name === new URL(r.relay).host ? r.relay : `${r.name}, ${r.relay}`}: ${r.connected ? 'connected' : 'not connected right now'}`,
+      ...(r.browsers.length ? r.browsers.map(x => `  ${x.id.slice(0, 8)}  ${x.name}, ${x.on ? 'connected' : `last here ${ago(x.seen)}`}`) : ['  no browser yet; `yap pair` connects one']),
+    ]
+    console.log(relays.length ? relays.flatMap(show).join('\n') : 'not paired. `yap pair` connects a browser')
   } else if (cmd === 'spawns' && rest[0]) {
     if (!(await running())) throw new Error('the daemon is not running, so nothing it started is running')
     type One = { id: string; task: string; done?: number; ok?: boolean; stopped?: true; result?: string; log: { n: number; line: string; you?: true }[] }

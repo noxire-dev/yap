@@ -64,6 +64,20 @@ export type YapEvent =
   | { type: 'doing'; repo: string; session: string; name: string; text: string }
   | { type: 'activity'; repo: string; spawn: string; line: string }
 
+/**
+ * One thing said on this computer, for the person to read back: a message, or a background session's start (`start`,
+ * its brief) or end (`end`, its last word). Names as they were then; `you` is the person.
+ */
+export interface Said {
+  at: number
+  /** The main checkout's folder. */
+  project: string
+  from: string
+  to: string[]
+  kind: 'say' | 'question' | 'blocker' | 'start' | 'end'
+  text: string
+}
+
 /** A message for the person, in `inbox`: from a session, or a background session they started ending. `repo` is the main checkout. */
 export type UserMessage = Message & { repo: string }
 
@@ -389,6 +403,16 @@ export class Sessions {
     this.toUser = this.toUser.slice(-INBOX)
     this.emit({ type: 'message', session: USER, name: USER, ...msg })
     return msg
+  }
+
+  /** Keeps what was said, for the person to read back. */
+  private keepSaid(repo: string, m: Omit<Said, 'at' | 'project'>) {
+    this.store.saveSaid(JSON.stringify({ at: this.now(), project: basename(checkout(repo)), ...m, text: m.text.slice(0, 2000) } satisfies Said), INBOX)
+  }
+
+  /** What was said on this computer, newest first. */
+  said(): Said[] {
+    return this.store.said().map(r => JSON.parse(r)).reverse()
   }
 
   /** What sessions left for the user, oldest first: after `since` (a `seq`), and in `repos` (main checkouts) when given. */
@@ -758,6 +782,7 @@ export class Sessions {
       const msg = this.tell(repo, { kind, origin: origin(s, m.user), from: this.label(s, false, via), sender: s?.id ?? '', text, ...(re ? { re } : {}) })
       if (s && kind !== 'say') (s.unanswered ??= []).push({ id: msg.id, to: [USER], kind, text })
       this.save(s)
+      this.keepSaid(repo, { from: s ? this.tag(s) : via ? 'you' : 'a program', to: ['you'], kind, text })
       return { id: msg.id, to: [`@${USER}`], woke: [] }
     }
     // An exact name wins over a prefix, so @auth reaches `auth` even with `auth-tests` around.
@@ -786,6 +811,7 @@ export class Sessions {
     }
     if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: them.map(o => o.id), kind, text })
     this.save(s, ...them)
+    this.keepSaid(them[0].repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: them.map(o => this.tag(o)), kind, text })
     const woke = await Promise.all(them.map(o => this.panes.wake(o, WAKE + from)))
     return { id, to: them.map(o => `@${this.tag(o)}`), woke: them.filter((_, i) => woke[i]).map(o => `@${this.tag(o)}`) }
   }
@@ -816,6 +842,7 @@ export class Sessions {
     const sp: Spawn = { id, cwd: m.cwd, task, from: s?.id ?? '', started: this.now(), name: '', ...(m.agent ? { agent: m.agent } : {}) }
     this.spawned.set(id, sp)
     this.keep(sp)
+    this.keepSaid(s?.repo ?? norm(m.cwd), { from: s ? this.tag(s) : 'you', to: [id.slice(0, 8)], kind: 'start', text: task })
     const who = s ? `session @${this.tag(s)}, which asked for it` : `${this.label(s, m.user)}, who asked for it, through \`yap spawns\``
     const prompt = `${task}\n\nyap started you in the background for ${this.label(s, m.user)}. Nobody is watching this session: make the calls yourself and say what you decided. If one is truly the user's to make, ask it with \`yap say --question '@user' <text>\` and carry on with the rest; an answer reaches you while you still run. End with what you did and anything left; that final message goes to ${who}. Other sessions may be working in this repository: their messages reach you, and yap warns you before you step on their work.`
     const onActivity = (line: string) => {
@@ -851,12 +878,14 @@ export class Sessions {
     this.forget(sp.id)
     const s = this.all.get(sp.from)
     const said = sp.result!.slice(0, 2000)
+    const repo = s?.repo ?? (await this.root(sp.cwd)).repo
+    this.keepSaid(repo, { from: sp.name || sp.id.slice(0, 8), to: [s ? this.tag(s) : 'you'], kind: 'end', text: said })
     // Named by the id `spawn` returned, so the asker can match it to what it started; the name it took, beside it.
     const id = sp.id.slice(0, 8)
     const from = `session @${id}`
     const msg = { kind: 'spawn' as const, origin: 'session' as const, from, sender: sp.id, text: said, ok, ...stopped }
     // Started by the user (or a session since gone): its end waits in the user's inbox.
-    if (!s) return void this.tell((await this.root(sp.cwd)).repo, msg)
+    if (!s) return void this.tell(repo, msg)
     this.post(s, msg, `Session @${id}${sp.name ? ` (@${sp.name})` : ''}, which you started, ${end?.aborted ? 'was stopped by the user' : ok ? 'finished' : 'failed'}: ${said}`)
     this.save(s)
     await this.panes.wake(s, `${WAKE}${from}`)

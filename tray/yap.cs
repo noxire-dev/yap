@@ -33,6 +33,8 @@ class Snapshot
     public string Notify = "all";
     public bool Awake = true;
     public int Pid;
+    /// <summary>The apps this computer is connected to that have a page to open: name and address.</summary>
+    public List<KeyValuePair<string, string>> Apps = new List<KeyValuePair<string, string>>();
 
     static string Str(IDictionary<string, object> o, string k) { object v; return o.TryGetValue(k, out v) && v is string ? (string)v : ""; }
     static double Num(IDictionary<string, object> o, string k)
@@ -61,6 +63,8 @@ class Snapshot
             object a;
             if (d.TryGetValue("awake", out a) && a is bool) s.Awake = (bool)a;
         }
+        foreach (var x in List(o, "relays"))
+            if (Str(x, "page") != "") s.Apps.Add(new KeyValuePair<string, string>(Str(x, "name"), Str(x, "page")));
         foreach (var x in List(o, "agents"))
         {
             var a = new Agent { Id = Str(x, "id"), Kind = Str(x, "kind"), Name = Str(x, "name"), State = Str(x, "state"), Doing = Str(x, "doing"), At = Num(x, "at") };
@@ -616,7 +620,8 @@ class Tray : NativeWindow
         menu.MenuItems.Add("-");
         Add("Open yap", () => Open(""));
         menu.MenuItems[menu.MenuItems.Count - 1].DefaultItem = true;
-        Add("Open Rinai", () => Start("https://rinai.dev/agents"));
+        foreach (var a in now.Apps) { string page = a.Value; if (page.StartsWith("https://") || page.StartsWith("http://")) Add("Open " + a.Key.Replace("&", "&&"), () => Start(page)); }
+        Add("Settings", () => Open("settings"));
         menu.MenuItems.Add("-");
         Add(now.Ending > 0 ? "Quit yap (" + Say.Agents(now.Ending) + " working)" : "Quit yap", Quit);
     }
@@ -798,6 +803,8 @@ static class Selftest
         Is(s.Working, 1, "working"); Is(s.Waiting, 1, "waiting"); Is(Say.Head(s), "1 agent needs you, 1 working", "head");
         Is(Say.Top(s)[0].Id, "b", "the one that asks is first");
         Is(Of(A("a", "chat", "working", "", 1) + "," + A("b", "spawn", "waiting", Q("q"), 1) + "," + A("c", "session", "working", "", 1) + "," + A("d", "session", "waiting", Q("q"), 1) + "," + A("e", "chat", "stopped", "", 1), "all").Ending, 2, "Quit ends no session in a terminal");
+        var apps = Snapshot.Parse("{\"relays\":[{\"name\":\"Rinai\",\"page\":\"https://rinai.dev/agents\"},{\"name\":\"no.page\",\"page\":null}]}").Apps;
+        Is(apps.Count, 1, "only an app with a page can be opened"); Is(apps[0].Key + " " + apps[0].Value, "Rinai https://rinai.dev/agents", "the app's page");
         Is(Snapshot.Parse("{}").Agents.Count, 0, "an answer without agents"); Is(Snapshot.Parse("[]").Awake, true, "an answer of another shape");
         Is(Say.Head(new Snapshot()), "No agent is working", "nothing on");
 
