@@ -1,3 +1,4 @@
+import { rm } from 'node:fs/promises'
 import { copyFileSync, existsSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { tmpdir } from 'node:os'
@@ -478,7 +479,13 @@ export class LocalWorkspace implements Workspace {
   }
 
   async cleanup(repo: string, dir: string, branch?: string) {
-    await this.git(repo, 'worktree', 'remove', '--force', dir)
+    const r = await this.git(repo, 'worktree', 'remove', '--force', dir)
+    // A program that just ended can hold its folder a moment longer on Windows. git has let go of the tree by then and
+    // won't try again; nor does Bun's rm, whatever its maxRetries.
+    for (let i = 0; i < 20 && !r.ok && /failed to delete/i.test(r.log) && existsSync(dir); i++) {
+      await Bun.sleep(100)
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
+    }
     if (branch) await this.git(repo, 'branch', '-D', branch)
   }
 }
