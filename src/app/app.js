@@ -626,6 +626,10 @@ function settingsPage() {
       relays.map(r => row(r.name, state(r), () => go('relay', { relay: r.relay }), { dot: r.connected, key: r.relay })),
       h('div', { class: 'acts', key: 'acts' }, button('Connect an app', () => go('connect'), { cls: relays.length ? '' : 'main', icon: 'add' }))),
     part('Projects', row(projects.length ? many(projects.length, 'folder') : 'None yet', projects.length ? listed(projects.map(p => p.name)) : 'Where an app may start agents', () => go('projects'), { key: 'projects' })),
+    part('Look', choice('Look', [['system', 'Auto'], ['dark', 'Black'], ['light', 'White']], document.documentElement.dataset.look, v => {
+      localStorage.setItem('yap-look', (document.documentElement.dataset.look = v))
+      draw()
+    })),
     part('This computer',
       opt('Start when I log in', windows ? 'So your apps can reach it.' : 'On Windows for now.', toggle('login', login, 'Start when I log in', !windows)),
       opt('Tell me', icon ?? 'With a notification from the icon by the clock.', choice('Tell me', [['asks', 'Questions'], ['all', 'Everything'], ['off', 'Nothing']], settings.notify, notify, !tray), 'wrap'),
@@ -659,7 +663,7 @@ function draw() {
   const n = s.line === 'on' ? questions().length : 0
   const asks = n > 0 && s.at === 'home'
   document.body.classList.toggle('asked', asks)
-  document.querySelector('meta[name=theme-color]').content = asks ? '#FFB224' : '#12413F'
+  document.querySelector('meta[name=theme-color]').content = getComputedStyle(document.body).backgroundColor
   document.title = n ? `(${n}) yap` : 'yap'
   // A new place, or what had the keyboard is gone: the next best thing gets it.
   const place = `${s.line} ${s.at} ${s.at === 'home' ? s.q : ''} ${!!s.offer?.code} ${!!s.invite?.text}`
@@ -691,6 +695,8 @@ function draw() {
 }
 listen()
 setInterval(draw, 30_000)
+// The title bar takes its colour from the page.
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw)
 function follow(e) {
   const a = e.target.closest?.('a[href^=http]')
   if (!a) return
