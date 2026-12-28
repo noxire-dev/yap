@@ -98,7 +98,7 @@ export function play(scene) {
   const one = a => ({
     branch: a.kind === 'chat' ? `yap/${a.task ?? 'chat'}-${a.id}` : null, pr: a.state === 'done' ? { number: 341, url: 'https://github.com/acme/shop/pull/341' } : null, model: '', queued: scene === 'queued' && a.kind === 'chat' && a.state === 'working' ? 'Leave the desktop alone: only touch needs this.' : null,
     run: a.task === 231 ? { state: 'running', url: 'http://localhost:5174/' } : null, files: a.kind === 'session' ? ['src/demo.css', 'src/plane.js', 'src/index.astro', 'public/archivo.woff2'] : [],
-    can: { say: a.kind !== 'spawn' || ['working', 'waiting'].includes(a.state), stop: a.state === 'working' || a.state === 'waiting', folder: true }, events: events(a.said ?? (a.state === 'failed' ? FAILED : a.state === 'stopped' ? STOPPED : EVENTS)), ...a,
+    can: { say: a.kind !== 'spawn' || ['working', 'waiting'].includes(a.state), stop: a.kind !== 'session' && ['working', 'waiting'].includes(a.state), folder: true }, events: events(a.said ?? (a.state === 'failed' ? FAILED : a.state === 'stopped' ? STOPPED : EVENTS)), ...a,
   })
   return {
     now,

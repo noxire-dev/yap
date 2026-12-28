@@ -357,7 +357,7 @@ export function appBrowser(there: (p: string) => boolean = existsSync, env: Reco
 export function openWindow(link: string, home: string, exe = appBrowser()) {
   if (!exe) return void browse(link)
   const profile = join(home, 'window')
-  start([exe, `--app=${link}`, `--user-data-dir=${profile}`, ...(existsSync(profile) ? [] : ['--window-size=440,720']), '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions'])
+  start([exe, `--app=${link}`, `--user-data-dir=${profile}`, ...(existsSync(profile) ? [] : ['--window-size=1080,760']), '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-extensions'])
 }
 
 // The folder picker everyone knows, on top: a window from the background opens behind the others without an owner that is.
