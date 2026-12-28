@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
 jobs:
   check:
     # Windows, where yap is used and where its path and line-ending rules bite.
@@ -11,4 +13,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - run: bun install
+      # The checks make commits, and this machine has nobody to make them as.
+      - run: git config --global user.name check && git config --global user.email check@localhost
       - run: bun run check
