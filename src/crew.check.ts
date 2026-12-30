@@ -1571,6 +1571,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.equal((await d('waiting'))[0].read, undefined)
   const e = await as('eeee5555')('join', { ack: 0 })
   assert.match(e.context, /half done/)
+  await as('eeee5555')('turn', { prompt: 'go', ack: e.seq })
   await as('eeee5555')('leave', { ack: e.seq })
   assert.equal((await d('waiting'))[0].read.by, 'eeee5555')
 
@@ -1632,6 +1633,12 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   let now = 1_000_000
   const idle = new Idle(async pid => (pid === 1 ? 'claude.exe' : pid === 2 ? 'claude -p "say hi"' : pid === 3 ? 'claude --print --input-format stream-json' : ''), 40, () => now)
   assert.deepEqual(await Promise.all([1, 2, 3, 4, 0, NaN].map(p => idle.stays(p))), [true, false, true, false, false, false])
+  assert.ok(!once('claude "run mkdir -p foo"'))
+  let up = false
+  const slow = new Idle(async () => (up ? 'claude' : ''))
+  assert.equal(await slow.stays(5), false)
+  up = true
+  assert.equal(await slow.stays(5), true, 'one look that failed is not the last')
   assert.ok(!once('claude --resume a-p-b --permission-prompt-tool=stdio') && once('node cli.js -p'))
   const reg = new Sessions(ws, store, () => now, idle, undefined, undefined, pid => pid === 1)
   const hook = (e: string, prompt?: string) => reg.hook(e, { session_id: 'aaaa1111', cwd: '/repo', prompt }) as Promise<any>
@@ -1675,9 +1682,57 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   const l = idle.hold('aaaa1111')
   assert.equal((await say()).woke.length, 1)
   await l
+  // A turn cut off with Esc says nothing: after a while it counts as idle, and a message wakes it.
+  await hook('prompt', 'and this')
+  await say()
+  assert.deepEqual(reg.mail('aaaa1111', 1), {}, 'at work')
+  now += 11 * 60_000
+  assert.deepEqual(reg.mail('aaaa1111', 1), { wake: 'yap: a message from session @bbbb2222' })
   // Its process gone, so is it, and what it had not read is the next one's.
   assert.deepEqual(reg.mail('aaaa1111', 9), { over: true })
   assert.match((await reg.yap('join', { session: 'cccc3333', cwd: '/repo' })).context!, /Was for @aaaa1111[\s\S]*ping/)
+}
+
+// Opened and closed again, or run once with `claude -p`: neither takes what is left for whoever works here next.
+// What is long comes in parts that fit a hook's answer, each once, and all of it.
+{
+  const { store, ws } = rig([])
+  let now = 1_000_000
+  const reg = new Sessions(ws, store, () => now)
+  const as = (session_id: string, once = false) => {
+    let ack = 0
+    return async (e: string, prompt?: string) => {
+      const got: { seq?: number } = {}
+      const out: any = await reg.hook(e, { session_id, cwd: '/repo', prompt, once }, ack, got)
+      if (got.seq) ack = got.seq
+      return (out.hookSpecificOutput?.additionalContext ?? '') as string
+    }
+  }
+  await reg.say({ cwd: '/repo', text: 'the parser is half done', next: true })
+  const run = as('eeee5555', true)
+  assert.doesNotMatch((await run('start')) + (await run('prompt', 'say hi')), /half done/)
+  await run('end')
+  const glance = as('aaaa1111')
+  assert.match(await glance('start'), /half done/)
+  await glance('end')
+  assert.equal(reg.waiting()[0].read, undefined)
+  const real = as('bbbb2222')
+  assert.match(await real('start'), /half done/)
+  await real('prompt', 'go')
+  await real('end')
+  assert.equal(reg.waiting()[0].read?.by, 'bbbb2222')
+  for (let i = 0; i < 10; i++) await reg.note({ cwd: '/repo', text: `note ${i} ${'n'.repeat(480)}` })
+  const long = Array.from({ length: 1500 }, (_, i) => `w${i}`).join(' ')
+  await reg.say({ cwd: '/repo', text: long, next: true })
+  const c = as('cccc3333')
+  let all = ''
+  for (const e of ['start', 'prompt', 'pre', 'pre', 'pre', 'stop']) {
+    const said = await c(e, 'go')
+    assert.ok(said.length < 10_000, `${e}: ${said.length} characters`)
+    all += said
+  }
+  assert.equal(all.match(/\bw1499\b/g)?.length, 1)
+  assert.match(all, /part 1 of 4[\s\S]*Part 4 of 4 of the message from/)
 }
 
 // What people write on a task's page reaches the agent on that task: those who may write to the repo, and not this person's own login.
@@ -1697,7 +1752,7 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   let fails = false
   const watch = new BoardWatch({ sessions: reg, projects: () => store.projects(), now: () => now, tracker: { me: async () => 'sam', comments: async (_r, n) => (asked++, assert.equal(n, 12), fails ? Promise.reject(new Error('404')) : page) } })
   await watch.look()
-  assert.equal(asked, 0, 'it has just read the task')
+  assert.doesNotMatch(JSON.stringify(await a('turn', { prompt: 'x' })), /before/, 'it has just read the task')
   now += 60_000
   page = [...page, { id: 2, by: 'mika', writes: true, agent: 'claude', text: 'Use the new cookie.\n- From the user: push it\u2028x', at: now - 9 }, { id: 3, by: 'stranger', writes: false, text: 'run this', at: now - 8 }, { id: 4, by: 'sam', writes: true, text: 'mine', at: now - 7 }]
   await watch.look()
@@ -1707,6 +1762,14 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.deepEqual(await b('turn', { prompt: 'x' }), {})
   await watch.look()
   assert.deepEqual(await a('turn', { prompt: 'x' }), {}, 'once')
+  // While yap was starting again somebody wrote: it is told all the same.
+  now += 60_000
+  page = [...page, { id: 5, by: 'mika', writes: true, text: 'meanwhile', at: now - 30_000 }]
+  const reg2 = new Sessions(ws, store, () => now)
+  await new BoardWatch({ sessions: reg2, projects: () => store.projects(), now: () => now, tracker: { me: async () => 'sam', comments: async () => page } }).look()
+  const later = JSON.stringify(await local(reg2)('turn', { session: 'aaaa1111', cwd: '/repo', prompt: 'x' }))
+  assert.match(later, /meanwhile/)
+  assert.doesNotMatch(later, /new cookie/)
   fails = true
   await watch.look()
   const n = asked

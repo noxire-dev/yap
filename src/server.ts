@@ -85,7 +85,8 @@ const watch = () => void crew.watch().catch(() => {})
 watch()
 setInterval(watch, 60_000)
 const idle = new Idle()
-const sessions = new Sessions(ws, store, Date.now, new AnyPanes([idle, new HerdrCore(), new Herdr()]), new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
+const panes = new AnyPanes([idle, new HerdrCore(), new Herdr()])
+const sessions = new Sessions(ws, store, Date.now, { wake: async (s, text) => settings().wake && panes.wake(s, text) }, new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
 
 // The browsers `yap pair` let in, and the one line out to the relay they come through.
 /** Whole or not at all: it holds keys. */
@@ -254,7 +255,7 @@ server.reload({
           const as = q.get('session')
           const ack = q.get('ack')
           const got: { seq?: number } = {}
-          const out = await sessions.hook(req.params.event, { ...input, ...(as ? { session_id: as } : {}), codex: q.get('for') === 'codex', terminal: q.get('terminal') || undefined }, ack && /^\d+$/.test(ack) ? Number(ack) : undefined, got)
+          const out = await sessions.hook(req.params.event, { ...input, ...(as ? { session_id: as } : {}), codex: q.get('for') === 'codex', once: q.has('once'), terminal: q.get('terminal') || undefined }, ack && /^\d+$/.test(ack) ? Number(ack) : undefined, got)
           return Response.json(out, got.seq ? { headers: { 'x-yap-seq': String(got.seq) } } : undefined)
         } catch {
           return Response.json({})
@@ -273,6 +274,7 @@ server.reload({
         if (!settings().wake || !(await idle.stays(pid))) return over
         const m = sessions.mail(String(input.session_id ?? ''), pid)
         if ('over' in m) return over
+        if (m.wake) idle.end(String(input.session_id))
         const got = m.wake ?? (await idle.hold(String(input.session_id), req.signal))
         return got === null ? over : got === undefined ? new Response(null, { status: 204 }) : new Response(got)
       },

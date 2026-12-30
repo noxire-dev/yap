@@ -31,8 +31,9 @@ if [ "$1" = wait ]; then
       "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/wait?pid=$CLAUDE_PID" 2>/dev/null)
     case ${out##*
 } in
-      200) printf '%s\n' "${out%
-*}" >&2; exit 2 ;;
+      # Nothing else wakes it: a yap from before this answers 200 to every hook, and each wake would lead to the next.
+      200) case $out in 'yap: a message from '*) printf '%s\n' "${out%
+*}" >&2; exit 2 ;; esac; exit 0 ;;
       204) tries=0 ;;
       # yap starts again: a moment, and it is back.
       '' | 000) tries=$((tries + 1)); sleep 3 ;;
@@ -42,11 +43,14 @@ if [ "$1" = wait ]; then
   exit 0
 fi
 is_yap || exit 0
+# `claude -p` answers once and ends: what is left for whoever works here next is not for it.
+once=
+[ "$CLAUDE_CODE_ENTRYPOINT" = sdk-cli ] && once='&once=1'
 ack=0
 [ -n "$id" ] && [ -f "$c" ] && ack=$(cat "$c")
 out=$(printf '%s' "$in" | curl -sf -m 2 -w '\n%header{x-yap-seq}' -H content-type:application/json \
   -H "x-yap-token: $(cat "$h/token" 2>/dev/null)" --data-binary @- \
-  "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/$1?ack=$ack${YAP_SESSION:+&session=$YAP_SESSION}${HC_TERMINAL_ID:+&terminal=$HC_TERMINAL_ID}" 2>/dev/null) || exit 0
+  "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/$1?ack=$ack$once${YAP_SESSION:+&session=$YAP_SESSION}${HC_TERMINAL_ID:+&terminal=$HC_TERMINAL_ID}" 2>/dev/null) || exit 0
 seq=${out##*
 }
 printf '%s' "${out%

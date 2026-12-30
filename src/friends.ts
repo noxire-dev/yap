@@ -65,6 +65,8 @@ interface Live {
   heard: number[]
   /** What waits for them is on its way; or tried, and not again before then. */
   sending?: boolean
+  /** Messages of theirs being told now, by id. */
+  taking?: Map<string, Promise<unknown>>
   again?: number
 }
 
@@ -99,6 +101,12 @@ const LOOK = 5_000
 
 /** What another try may mend: they are away, the line broke, or they have had as many as they take for now. */
 const passing = (e: any) => [429, 500, 502, 503, 504].includes(e?.status)
+/** Why it did not go, in our words: theirs would be read as yap's own. */
+const refusal = (e: any, name: string) =>
+  ({
+    403: `${name} does not share that project`, 404: `there is no such session at ${name}'s`, 409: `more than one session of ${name}'s goes by that name`,
+    413: 'it is too long', 507: `too many messages wait unread for ${name}'s agents already`,
+  } as Record<number, string>)[e?.status] ?? `${name}'s yap did not take it${Number.isInteger(e?.status) ? ` (${e.status})` : ''}`
 const oops = (status: number, why: string) => Object.assign(new Error(why), { status })
 /** A name somebody else chose, fit for a sentence an agent or a person reads. */
 const plain = (v: unknown, max = 40) => String(v ?? '').replace(/[^\p{L}\p{N} ._-]/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, max)
@@ -231,7 +239,10 @@ export class Friends implements Away {
     return k
   }
   private async learn() {
+    const had = this.keys.size
     for (const p of this.o.projects()) await this.key(p).catch(() => {})
+    // Friends were told of fewer.
+    if (this.keys.size > had) this.look()
   }
   private here(key: string) {
     return this.o.projects().find(p => this.keys.get(p.path) === key)
@@ -335,7 +346,7 @@ export class Friends implements Away {
     f.shares = on ? [...f.shares, key] : f.shares.filter(k => k !== key)
     if (!on) {
       f.together = f.together?.filter(k => k !== key)
-      f.out = f.out?.filter(m => m.project !== key)
+      this.giveUp(f, `this project is not shared with ${f.name} any more`, m => m.project === key)
     }
     this.save()
     this.look()
@@ -362,10 +373,21 @@ export class Friends implements Away {
     this.save()
   }
 
+  /** What waits for them will not go: whoever wrote it hears. */
+  private giveUp(f: Kept, why: string, which: (m: Out) => boolean = () => true) {
+    for (const m of (f.out ?? []).filter(which)) {
+      const p = this.here(m.project)
+      if (p) void this.o.sessions.bounced(p.path, { ...m, friend: f.name }, why).catch(() => {})
+    }
+    f.out = f.out?.filter(m => !which(m))
+  }
+
   /** Ends it for both. */
   async remove(id: string) {
     const f = this.get(id)
     const l = this.of(f)
+    this.giveUp(f, `you and ${f.name} are not connected any more`)
+    this.o.sessions.unfriend(f.id)
     this.all = this.all.filter(x => x !== f)
     this.live.delete(id)
     this.save()
@@ -487,15 +509,28 @@ export class Friends implements Away {
     if (verb !== 'say') throw oops(400, `a friend can't ask for ${line(verb, 40)}`)
     // Those that are refused count too.
     this.pace(f).push(this.now())
+    // Just started, or a project that is new: which is which takes a look at each.
+    if (f.shares.includes(body?.project) && !this.here(body.project)) await this.learn()
     const p = f.shares.includes(body?.project) ? this.here(body.project) : undefined
     if (!p) throw oops(403, `${this.called()} does not share that project`)
     const text = words(body.text)
     if (!text || text.length > LONG) throw oops(413, `a message to a friend is 1 to ${LONG} characters`)
     const seen = f.got?.find(([id]) => id === String(body.id ?? ''))
     if (seen) return seen[1]
+    // Sent again while the first is still being told.
+    const l = this.of(f)
+    const key = String(body.id ?? '')
+    const going = l.taking?.get(key)
+    if (going) return going
+    const taken = this.take(f, p, text, body)
+    if (key) (l.taking ??= new Map()).set(key, taken)
+    return taken.finally(() => l.taking?.delete(key))
+  }
+
+  private async take(f: Kept, p: Project, text: string, body: any) {
     const id = (v: unknown) => (/^[\w-]{8,64}$/.test(String(v ?? '')) ? String(v) : undefined)
     const answer = await this.o.sessions.hear({
-      friend: f.name, project: p.path, text,
+      friend: f.name, friendId: f.id, project: p.path, text,
       from: `${f.slug}/${slugged(String(body.from ?? '')) || 'somebody'}`,
       back: `${f.slug}/${slugged(String(body.back ?? '')) || 'all'}`,
       id: id(body.id) ?? crypto.randomUUID(), re: id(body.re), every: body.every === true, next: body.next === true, sent: Number.isFinite(body.sent) ? body.sent : undefined,
@@ -603,7 +638,7 @@ export class Friends implements Away {
         const got = await this.pass(f, out)
         return got?.waiting === true ? { to: [`@${f.slug}`], waiting: 'there' as const } : { to: (Array.isArray(got?.to) ? got.to : []).map((t: unknown) => `@${f.slug}/${slugged(String(t))}`) as string[] }
       } catch (e: any) {
-        if (!passing(e)) throw new Error(`${f.name}'s yap: ${e?.message ?? e}`)
+        if (!passing(e)) throw new Error(`not delivered: ${refusal(e, f.name)}`)
         // It may have arrived with its answer lost: under the same id, it is not told twice.
         this.of(f).again = this.now() + AGAIN
       }
@@ -623,6 +658,7 @@ export class Friends implements Away {
   private deliver() {
     for (const f of this.all) {
       const l = this.of(f)
+      if (f.out?.length && l.status === 'revoked') this.giveUp(f, `${f.name} ended the connection`), this.save()
       if (!f.out?.length || l.sending || !this.on(f) || (l.again ?? 0) > this.now()) continue
       l.sending = true
       void (async () => {
@@ -633,7 +669,7 @@ export class Friends implements Away {
           } catch (e: any) {
             if (passing(e)) return void (l.again = this.now() + AGAIN)
             const p = this.here(m.project)
-            if (p) await this.o.sessions.bounced(p.path, { ...m, friend: f.name }, line(e?.message ?? e, 300)).catch(() => {})
+            if (p) await this.o.sessions.bounced(p.path, { ...m, friend: f.name }, refusal(e, f.name)).catch(() => {})
           }
           f.out = f.out.filter(x => x !== m)
           this.save()
@@ -653,7 +689,7 @@ export class Friends implements Away {
     // One who does not share it back would not hear a word; one we have not heard from yet may.
     return this.shares(project)
       .filter(({ f, key }) => this.of(f).status !== 'revoked' && (!this.of(f).state || this.of(f).state!.projects.some(p => p.key === key)))
-      .map(({ f, key }) => ({ slug: f.slug, name: f.name, on: this.on(f), together: this.close(f, key) }))
+      .map(({ f, key }) => ({ id: f.id, slug: f.slug, name: f.name, on: this.on(f), together: this.close(f, key) }))
   }
 
   out(): Waits[] {

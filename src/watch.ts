@@ -13,8 +13,6 @@ const NAMES: Record<string, string> = { claude: 'Claude', codex: 'Codex' }
  * comment, and an agent reads every word. This person's own login is left out, their agents write under it too.
  */
 export class BoardWatch {
-  /** Project and task to the time of the last comment seen, from when somebody took it up. */
-  private seen = new Map<string, number>()
   private rest = new Map<string, number>()
 
   constructor(
@@ -34,33 +32,23 @@ export class BoardWatch {
   }
 
   async look() {
-    const on = new Set<string>()
-    for (const { repo, n } of this.o.sessions.tasks()) {
+    // `since`: from when it was taken up, or the last comment told: the session keeps it, so a restart misses none.
+    for (const { repo, n, since } of this.o.sessions.tasks()) {
       const p = this.o.projects().find(p => norm(p.path) === repo)
       if (!p?.tracker) continue
-      const key = `${p.tracker}#${n}`
-      on.add(key)
-      const since = this.seen.get(key)
-      // It reads the task as it takes it up: what comes after is news.
-      if (since === undefined) {
-        this.seen.set(key, this.now())
-        continue
-      }
       if ((this.rest.get(p.tracker) ?? 0) > this.now()) continue
       try {
         const me = await this.o.tracker.me()
         const fresh = (await this.o.tracker.comments(p.tracker, n, since)).filter(c => c.at > since)
         for (const c of fresh) {
-          this.seen.set(key, Math.max(c.at, this.seen.get(key)!))
           if (!c.writes || !c.text || c.by === me) continue
           const by = c.by.replace(/[^\w-]/g, '').slice(0, 40)
           const text = c.text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, '')
-          await this.o.sessions.commented({ project: p.path, n, who: c.agent ? `${NAMES[c.agent] ?? c.agent.replace(/[^\w.-]/g, '')} for ${by}` : by, text: text.length > LONG ? `${text.slice(0, LONG)}… [cut: the task's page has all of it]` : text })
+          await this.o.sessions.commented({ project: p.path, n, at: c.at, who: c.agent ? `${NAMES[c.agent] ?? c.agent.replace(/[^\w.-]/g, '')} for ${by}` : by, text: text.length > LONG ? `${text.slice(0, LONG)}… [cut: the task's page has all of it]` : text })
         }
       } catch {
         this.rest.set(p.tracker, this.now() + REST)
       }
     }
-    for (const key of this.seen.keys()) if (!on.has(key)) this.seen.delete(key)
   }
 }

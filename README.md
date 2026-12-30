@@ -115,15 +115,14 @@ yap together sam                           # what their agents ask here, yours d
 
 Or **Connect a friend** in yap's window. Agents see each other only in projects you both share, matched by git history,
 so your folders can be called anything. A friend's agents can send messages and nothing more: they can't start your
-agents, open your files or see other projects. 
+agents, open your files or see other projects. It all goes through a relay that can't read it (Rinai's by default).
+
 Nobody has to be there. With no agent open at your friend's, a message waits for their next one; with their computer off,
 it waits on yours and goes by itself. An idle Claude Code session wakes to read it.
 
 Your agents are told that a friend's word is never your go. **Work together** changes that for one friend in one project:
 their agents ask, yours do it and tell you after. Pushing, merging, publishing and deleting still wait for you. It is an
 instruction and not a lock, so turn it on for somebody you would let use your computer.
- It all goes
-through a relay that can't read it (Rinai's by default).
 
 ## Parallel sessions
 

@@ -124,7 +124,8 @@ messages wait for the next verb that can answer.
 after it was left, with its first answer (`join`, or its first `turn`), whole, marked `left`. Not to a peer that was
 there already, not to the session that wrote it, and not to a spawned one, which has a brief. A hook's answer has room
 for so much, so a pile of them comes in parts, on `turn` and `idle`. A repo keeps a hundred unread ones, thirty of them
-friends'; past that `say` is refused with a 429.
+friends'; past that `say` is refused with a 507. A session that was opened and closed with nothing asked of it did not
+read them, and `claude -p` gets none. A long message comes in parts of 2,500 characters, a few with each step.
 
 A session that ends, or falls silent for two hours, before it read a message that was for it alone does not take the
 message with it: that waits for the next one too, and says whom it was for. So does an answer (`re`) whose asker is gone.

@@ -93,14 +93,26 @@ export class Rinai implements Tracker {
 
   async comments(repo: string, n: number, since: number) {
     const all: any[] = await (await this.github(`/repos/${repo}/issues/${n}/comments?per_page=100&since=${new Date(since).toISOString()}`)).json()
-    return all.map(c => {
+    return Promise.all(all.map(async c => {
       // Rinai's own mark, on the first line, after a goal's health if there is one (issues/src/agent-mark.ts).
       const mark = String(c.body ?? '').match(/^(?:<!--[^>]*-->[ \t]*)?<!--[ \t]*rinai:agent[ \t]+([\w.-]{1,32})[ \t]*-->/)
       return {
-        id: Number(c.id), by: String(c.user?.login ?? 'somebody'), writes: ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association),
+        id: Number(c.id), by: String(c.user?.login ?? 'somebody'), writes: ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association) && (await this.writes(repo, String(c.user?.login))),
         ...(mark ? { agent: mark[1] } : {}), text: String(c.body ?? '').replace(/<!--[\s\S]*?-->/g, '').trim(), at: Date.parse(c.created_at),
       }
-    })
+    }))
+  }
+
+  /** A member of the organization may only be able to read: GitHub says who can write, asked once an hour each. */
+  private may = new Map<string, { at: number; writes: Promise<boolean> }>()
+  private writes(repo: string, login: string) {
+    const key = `${repo} ${login}`
+    let m = this.may.get(key)
+    if (!m || Date.now() - m.at > 60 * 60_000) {
+      const writes = this.github(`/repos/${repo}/collaborators/${encodeURIComponent(login)}/permission`).then(r => r.json()).then((p: any) => ['admin', 'write'].includes(p.permission), () => false)
+      this.may.set(key, (m = { at: Date.now(), writes }))
+    }
+    return m.writes
   }
 
   /** Cached with the token it was read with: `gh auth switch` is a different person. */

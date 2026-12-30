@@ -15,8 +15,13 @@ export const NEXT = 'next'
 /** Unread messages kept for whoever comes next, a repo; and how many of them may be friends'. */
 const BOX = 100
 const THEIRS = 30
-/** Characters of them one answer brings, so a hook's answer still fits (Claude Code cuts at 10,000). The rest come with the next. */
-const ROOM = 7000
+/** Characters of messages one answer brings, with the overview counted in, so a hook's answer still fits (Claude Code cuts at 10,000). The rest come with the next. */
+const ROOM = 6500
+/** A message longer than this comes in parts. */
+const PART = 2500
+/** A session that says it works has not said so for this long: the person cut the turn off, which nobody reports. */
+const QUIET = 10 * 60_000
+export const working = (s: { busy?: boolean; at?: number }, now: number) => !!s.busy && now - (s.at ?? 0) < QUIET
 /** One that was read stays this long, to show who read it. */
 const READ = 7 * 24 * 60 * 60_000
 /** Times in a row a session is woken with no word from the person at it: two that keep each other going stop here. */
@@ -109,6 +114,8 @@ export interface Said {
   to: string[]
   kind: 'say' | 'question' | 'blocker' | 'start' | 'end'
   text: string
+  /** The message's id. */
+  id?: string
 }
 
 /** A session on a friend's computer, as their yap tells it. */
@@ -130,7 +137,7 @@ export interface Away {
   /** To `sam/auth`, or all of a friend's there with `sam` or `sam/all`. Throws when it did not arrive. `back` is what an answer goes to. */
   say(project: string, m: { to: string; from: string; back: string; id: string; kind: string; text: string; re?: string }): Promise<{ to: string[]; waiting?: 'here' | 'there' }>
   /** The friends who share this project, there or not. */
-  people(project: string): { slug: string; name: string; on: boolean; together: boolean }[]
+  people(project: string): { id: string; slug: string; name: string; on: boolean; together: boolean }[]
   /** What is written to friends and waits here for their computer. */
   out(): Waits[]
   /** Takes one of those back. False when there is no such. */
@@ -166,8 +173,9 @@ interface Left {
   text: string
   line: string
   re?: string
-  /** A friend's: where an answer goes. */
+  /** A friend's: where an answer goes, and which friend. */
   back?: string
+  friend?: string
   /** The session it was for, which left before it read it. */
   was?: string
   read?: { by: string; session: string; at: number }
@@ -245,9 +253,16 @@ interface Session {
   /** With `line`, the message as the model reads it. */
   /** `tries` and `sent`: how often and when it was last delivered, kept until acked when the session acks. */
   /** `wide`: others got it too, so with this one gone it is not lost. `back`: where an answer to a friend's goes. */
-  inbox: (Message & { line: string; tries?: number; sent?: number; wide?: true; back?: string })[]
+  /** `friend`: which one's, as a name can become another's. `of`: a later part of the message with this id. */
+  inbox: (Message & { line: string; tries?: number; sent?: number; wide?: true; back?: string; friend?: string; of?: string })[]
   /** Its start on the clock of `seq`: what was left before it is for it. */
   born?: number
+  /** Something was asked of it: until then nobody has read what it was told as it started. */
+  used?: true
+  /** It answers once and ends (`claude -p`): what is left for whoever comes next is not for it. */
+  once?: true
+  /** The task `doing` names, and the time of the last comment there it was told of; at first, when it took it up. */
+  task?: { n: number; at: number }
   /** Times it was woken since the person last typed. */
   woken?: number
   /** When its running shell command started, to tell which files the command changed. */
@@ -382,6 +397,8 @@ export interface Call {
   name?: string
   /** join: the process speaking for the session, so it leaves when that process dies without saying so. */
   pid?: number
+  /** join: it answers once and ends. */
+  once?: boolean
   /** The herdr-core terminal it runs in (`HC_TERMINAL_ID`), so the Herdr app can show it and yap can wake it. */
   terminal?: string
   /** The highest `seq` this session showed its model. A session that sends it gets unacked messages again. */
@@ -415,6 +432,8 @@ export interface HookInput {
   codex?: boolean
   /** Set by the route from the hook's `HC_TERMINAL_ID`. */
   terminal?: string
+  /** Set by the hook for `claude -p`: it answers once and ends. */
+  once?: boolean
 }
 
 /** The files a Codex patch touches: `*** Add File: a`, `*** Update File: b`, `*** Delete File: c`, `*** Move to: d`. */
@@ -499,9 +518,14 @@ export class Sessions {
   }
 
   /** Queue `m` for `o`, `line` for its model, and tell the listeners whom it is for. */
-  private post(o: Session, m: Omit<Message, 'at' | 'id' | 'seq'> & { id?: string }, line: string, more: { wide?: true; back?: string } = {}) {
+  private post(o: Session, m: Omit<Message, 'at' | 'id' | 'seq'> & { id?: string }, line: string, more: { wide?: true; back?: string; friend?: string } = {}) {
     const msg = { id: randomUUID(), ...m, seq: this.next(), at: this.now() }
-    o.inbox.push({ ...msg, line, ...more })
+    const n = Math.ceil(line.length / PART)
+    o.inbox.push({ ...msg, line: n > 1 ? `${line.slice(0, PART)} [part 1 of ${n}]` : line, ...more })
+    for (let i = 1; i < n; i++) {
+      const text = line.slice(i * PART, (i + 1) * PART)
+      o.inbox.push({ ...msg, id: randomUUID(), seq: this.next(), kind: 'say', text, of: msg.id, ...more, line: `Part ${i + 1} of ${n} of the message from ${m.from}:\n${['friend', 'board'].includes(m.origin) ? '  > ' : ''}${text}` })
+    }
     this.emit({ type: 'message', repo: checkout(o.repo), session: o.id, name: o.name, ...msg })
   }
 
@@ -510,7 +534,7 @@ export class Sessions {
     const unread = this.left.filter(x => x.repo === w.repo && !x.read)
     const theirs = w.origin === 'friend'
     if (theirs ? unread.filter(x => x.origin === 'friend').length >= THEIRS : unread.length >= BOX)
-      throw Object.assign(new Error(`${unread.length} messages wait here already and nobody has read them: this one was not kept`), { status: 429 })
+      throw Object.assign(new Error(`${unread.length} messages wait here already and nobody has read them: this one was not kept`), { status: 507 })
     const row: Left = { at: this.now(), ...w, seq: this.next() }
     this.left.push(row)
     this.store.saveWaiting(row.id, JSON.stringify(row))
@@ -527,7 +551,7 @@ export class Sessions {
   /** What waits for `s`, which started after it was left, goes into its inbox: once, to one session, as much as fits. */
   private pick(s: Session) {
     // One that was started on a task has its brief: what is left is for who works here with the person.
-    if (this.spawned.has(s.id)) return
+    if (this.spawned.has(s.id) || s.once) return
     const mine = this.left.filter(w => !w.read && w.repo === s.repo && w.sender !== s.id && w.seq < (s.born ?? s.started))
     let room = ROOM - s.inbox.reduce((n, m) => n + m.line.length, 0)
     let n = 0
@@ -537,9 +561,9 @@ export class Sessions {
       n++
       w.read = { by: s.name, session: s.id, at: this.now() }
       this.store.saveWaiting(w.id, JSON.stringify(w))
-      const { id, kind, origin, from, sender, text, re, back } = w
+      const { id, kind, origin, from, sender, text, re, back, friend } = w
       const why = w.was ? `Was for @${w.was}, which ended before it read this` : 'Left for whoever works here next'
-      this.post(s, { id, kind, origin, from, sender, text, left: true, ...(re ? { re } : {}) }, `${why}, ${ago(w.at, this.now())}. ${w.line}`, back ? { back } : {})
+      this.post(s, { id, kind, origin, from, sender, text, left: true, ...(re ? { re } : {}) }, `${why}, ${ago(w.at, this.now())}. ${w.line}`, { ...(back ? { back } : {}), ...(friend ? { friend } : {}) })
       if (back && kind !== 'say') s.owed = [...(s.owed ?? []), { id, to: back }].slice(-50)
     }
     const more = mine.length - n
@@ -549,17 +573,19 @@ export class Sessions {
   /** What `s` did not get to read before it ended is somebody's still: it waits for whoever comes next. */
   private rescue(s: Session) {
     if (this.spawned.has(s.id)) return
+    // Opened and closed with nothing asked of it: nobody read what it was told either.
+    for (const w of s.used ? [] : this.left.filter(w => w.read?.session === s.id)) delete w.read, this.store.saveWaiting(w.id, JSON.stringify(w))
     for (const m of s.inbox) {
-      const w = this.left.find(w => w.id === m.id)
+      const w = this.left.find(w => w.id === (m.of ?? m.id))
       if (w) {
         delete w.read
         this.store.saveWaiting(w.id, JSON.stringify(w))
         continue
       }
       if (m.wide || !['say', 'question', 'blocker'].includes(m.kind) || m.origin === 'board') continue
-      const { id, kind, origin, from, sender, text, re, line, back, at } = m
+      const { id, kind, origin, from, sender, text, re, line, back, friend, at } = m
       try {
-        this.leave({ id, repo: s.repo, at, kind: kind as Left['kind'], origin, from, sender, text, line, was: this.tag(s), ...(re ? { re } : {}), ...(back ? { back } : {}) })
+        this.leave({ id, repo: s.repo, at, kind: kind as Left['kind'], origin, from, sender, text, line, was: this.tag(s), ...(re ? { re } : {}), ...(back ? { back } : {}), ...(friend ? { friend } : {}) })
       } catch {} // Full: `leave` said why to nobody, and there are a hundred to read first.
     }
   }
@@ -587,6 +613,12 @@ export class Sessions {
     return {}
   }
 
+  /** A friend the person ended it with: what they wrote and nobody has read goes with them. */
+  unfriend(id: string) {
+    for (const w of this.left.filter(w => w.friend === id && !w.read)) this.unleave(w)
+    for (const s of this.all.values()) if (s.inbox.some(m => m.friend === id)) (s.inbox = s.inbox.filter(m => m.friend !== id)), this.save(s)
+  }
+
   /** Wakes `o` if it sits idle, unless nobody has been at it for so long that it only talks to other agents. */
   private async wake(o: Session, from: string) {
     if ((o.woken ?? 0) >= WAKES) return false
@@ -602,7 +634,7 @@ export class Sessions {
     if (s && pid) s.pid = pid
     this.prune()
     if (!s || !this.all.has(session) || this.spawned.has(session)) return { over: true }
-    const m = s.busy || (s.woken ?? 0) >= WAKES ? undefined : s.inbox.find(m => !m.tries && m.kind !== 'note' && m.kind !== 'conflict')
+    const m = working(s, this.now()) || (s.woken ?? 0) >= WAKES ? undefined : s.inbox.find(m => !m.tries && m.kind !== 'note' && m.kind !== 'conflict')
     if (!m) return {}
     s.woken = (s.woken ?? 0) + 1
     return { wake: WAKE + m.from }
@@ -647,6 +679,8 @@ export class Sessions {
     if (!s) throw new Error('only a session is doing something: run it from inside one')
     const text = m.text.trim().split(/\r?\n/)[0].slice(0, 200)
     s.doing = text || undefined
+    const n = Number(text.match(/^#(\d{1,9})\b/)?.[1]) || 0
+    if (n !== s.task?.n) s.task = n ? { n, at: this.now() } : undefined
     this.save(s)
     this.emit({ type: 'doing', repo: checkout(s.repo), session: s.id, name: s.name, text })
     return {}
@@ -1030,9 +1064,10 @@ export class Sessions {
     if (owed) re = owed.id
     // Or something that was left: its asker, a friend's or one of ours, if it is still here. Else the answer waits as the question did.
     const row = re && !asker && !owed ? this.left.find(w => w.repo === repo && (w.id === re || (re!.length >= 8 && w.id.startsWith(re!)))) : undefined
+    const unread = row && !row.read
     if (row) {
       re = row.id
-      if (!row.read) (row.read = { by: s ? this.tag(s) : 'you', session: s?.id ?? '', at: now }), this.store.saveWaiting(row.id, JSON.stringify(row))
+      if (unread) (row.read = { by: s ? this.tag(s) : 'you', session: s?.id ?? '', at: now }), this.store.saveWaiting(row.id, JSON.stringify(row))
     }
     const to = (asked === NEXT ? '' : asked) || (asker && asker.id !== s?.id ? asker.id : (owed?.to ?? row?.back ?? (row && row.sender !== s?.id && this.all.has(row.sender) ? row.sender : undefined)))
     if (row && !to) next = true
@@ -1044,7 +1079,7 @@ export class Sessions {
       const msg = this.tell(repo, { kind, origin: origin(s, m.user), from: this.label(s, false, via), sender: s?.id ?? '', text, ...(re ? { re } : {}) })
       if (s && kind !== 'say') (s.unanswered ??= []).push({ id: msg.id, to: [USER], kind, text })
       this.save(s)
-      this.keepSaid(repo, { from: s ? this.tag(s) : via ? 'you' : 'a program', to: ['you'], kind, text })
+      this.keepSaid(repo, { from: s ? this.tag(s) : via ? 'you' : 'a program', to: ['you'], kind, text, id: msg.id })
       return { id: msg.id, to: [`@${USER}`], woke: [] }
     }
     // A friend's session has a slash in its address, which no name here has. Only what is addressed to a friend leaves
@@ -1052,11 +1087,15 @@ export class Sessions {
     if (to && !m.user && !named && this.away && (to.includes('/') || (this.away.knows(to) && !live.some(o => o.name === to)))) {
       const id = randomUUID()
       const kind = m.kind === 'question' || m.kind === 'blocker' ? m.kind : 'say'
-      const sent = await this.away.say(checkout(repo), { to: next && !to.includes('/') ? `${to}/${NEXT}` : to, from: s ? this.tag(s) : 'somebody', back: s ? s.id.slice(0, 8) : '', id, kind, text, ...(re ? { re } : {}) })
+      const sent = await this.away.say(checkout(repo), { to: next && !to.includes('/') ? `${to}/${NEXT}` : to, from: s ? this.tag(s) : 'somebody', back: s ? s.id.slice(0, 8) : '', id, kind, text, ...(re ? { re } : {}) }).catch(e => {
+        // The answer did not go, so the question still waits for one.
+        if (unread) delete row.read, this.store.saveWaiting(row.id, JSON.stringify(row))
+        throw e
+      })
       if (owed) for (const o of this.all.values()) if (o.owed?.includes(owed)) (o.owed = o.owed.filter(q => q !== owed)), this.save(o)
       if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: sent.to.length ? sent.to : [`@${to}`], kind, text })
       this.save(s)
-      this.keepSaid(repo, { from: s ? this.tag(s) : via ? 'you' : 'a program', to: sent.to.map(t => t.slice(1)), kind, text })
+      this.keepSaid(repo, { from: s ? this.tag(s) : via ? 'you' : 'a program', to: sent.to.map(t => t.slice(1)), kind, text, id })
       return { id, to: sent.to, woke: [], ...(sent.waiting ? { waiting: sent.waiting } : {}) }
     }
     if (next && to && !re) throw new Error('--next is for whoever comes next: name nobody, or a friend')
@@ -1064,10 +1103,10 @@ export class Sessions {
       const id = randomUUID()
       const kind = m.kind === 'question' || m.kind === 'blocker' ? m.kind : 'say'
       const from = this.label(s, m.user, via)
-      this.leave({ id, repo, kind, origin: origin(s, m.user), from, sender: s?.id ?? '', text, line: this.worded(id, kind, from, text, re), ...(re ? { re } : {}) })
+      this.leave({ id, repo, kind, origin: origin(s, m.user), from, sender: s?.id ?? '', text, line: this.worded(id, kind, from, re ? `${text}${this.about(re)}` : text, re), ...(re ? { re } : {}) })
       if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: [`@${NEXT}`], kind, text })
       this.save(s)
-      this.keepSaid(repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: [NEXT], kind, text })
+      this.keepSaid(repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: [NEXT], kind, text, id })
       return { id, to: [`@${NEXT}`], woke: [], waiting: 'next' }
     }
     // An exact name wins over a prefix, so @auth reaches `auth` even with `auth-tests` around.
@@ -1092,9 +1131,15 @@ export class Sessions {
     }
     if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: them.map(o => o.id), kind, text })
     this.save(s, ...them)
-    this.keepSaid(them[0].repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: them.map(o => this.tag(o)), kind, text })
+    this.keepSaid(them[0].repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: them.map(o => this.tag(o)), kind, text, id })
     const woke = await Promise.all(them.map(o => this.wake(o, from)))
     return { id, to: them.map(o => `@${this.tag(o)}`), woke: them.filter((_, i) => woke[i]).map(o => `@${this.tag(o)}`) }
+  }
+
+  /** For one who was not there when it was asked: the question an answer is to. */
+  private about(re: string) {
+    const q = this.said().find(q => q.id === re)
+    return q ? ` (the question was: ${under(q.text.slice(0, 300), '  > ')})` : ''
   }
 
   /** A message as its reader sees it. */
@@ -1112,7 +1157,7 @@ export class Sessions {
    * address the one who spoke, `back` the same by its id. All of it is another person's word: it is told as that, and
    * wakes an idle session as any message does.
    */
-  async hear(m: { friend: string; project: string; from: string; back: string; id: string; to?: string; every?: boolean; next?: boolean; kind: 'say' | 'question' | 'blocker'; text: string; re?: string; sent?: number }): Promise<{ to: string[]; waiting?: true }> {
+  async hear(m: { friend: string; friendId: string; project: string; from: string; back: string; id: string; to?: string; every?: boolean; next?: boolean; kind: 'say' | 'question' | 'blocker'; text: string; re?: string; sent?: number }): Promise<{ to: string[]; waiting?: true }> {
     this.prune()
     const live = [...this.all.values()].filter(o => checkout(o.repo) === norm(m.project) && this.now() - o.at <= LIVE)
     // An answer takes a question off a list only when that friend was asked it.
@@ -1120,7 +1165,7 @@ export class Sessions {
     const to = m.to
     const exact = live.filter(o => to && o.name === to)
     // A session with a brief of its own is not who a friend means by "somebody there".
-    const free = live.filter(o => !this.spawned.has(o.id)).sort((a, b) => b.at - a.at)
+    const free = live.filter(o => !this.spawned.has(o.id) && !o.once).sort((a, b) => b.at - a.at)
     const them = exact.length ? exact : to ? live.filter(o => o.id.startsWith(to)) : asker ? [asker] : m.next ? [] : m.every ? live : free.slice(0, 1)
     if (to && them.length > 1) throw Object.assign(new Error(`@${to} could be more than one session; give more of it`), { status: 409 })
     if (asker) asker.unanswered = asker.unanswered!.filter(q => q.id !== m.re)
@@ -1130,12 +1175,12 @@ export class Sessions {
     const said = { from: m.from, kind: m.kind, text: m.text }
     if (!them.length) {
       const { repo } = await this.root(m.project)
-      this.leave({ id: m.id, repo, kind: m.kind, origin: 'friend', from, sender: '', text: m.text, line, back: m.back })
+      this.leave({ id: m.id, repo, kind: m.kind, origin: 'friend', from, sender: '', text: m.text, line: m.re ? `${line}${this.about(m.re)}` : line, back: m.back, friend: m.friendId })
       this.keepSaid(repo, { ...said, to: [NEXT] })
       return { to: [], waiting: true }
     }
     for (const o of them) {
-      this.post(o, { id: m.id, kind: m.kind, origin: 'friend', from, sender: '', text: m.text, ...(asker ? { re: m.re } : {}) }, line, { back: m.back, ...(them.length > 1 ? { wide: true as const } : {}) })
+      this.post(o, { id: m.id, kind: m.kind, origin: 'friend', from, sender: '', text: m.text, ...(asker ? { re: m.re } : {}) }, line, { back: m.back, friend: m.friendId, ...(them.length > 1 ? { wide: true as const } : {}) })
       if (m.kind !== 'say') o.owed = [...(o.owed ?? []), { id: m.id, to: m.back }].slice(-50)
     }
     this.save(asker, ...them)
@@ -1160,19 +1205,19 @@ export class Sessions {
   tasks() {
     this.prune()
     const all = new Map<string, { repo: string; n: number; since: number }>()
-    for (const s of this.all.values()) {
-      const n = Number(s.doing?.match(/^#(\d{1,9})\b/)?.[1])
-      if (!n) continue
-      const k = `${checkout(s.repo)}#${n}`
-      all.set(k, { repo: checkout(s.repo), n, since: Math.min(all.get(k)?.since ?? Infinity, s.started) })
+    for (const { repo, task } of this.all.values()) {
+      if (!task) continue
+      const k = `${checkout(repo)}#${task.n}`
+      all.set(k, { repo: checkout(repo), n: task.n, since: Math.min(all.get(k)?.since ?? Infinity, task.at) })
     }
     return [...all.values()]
   }
 
   /** Somebody commented on task `n`: told to the sessions that work on it. `who` is made plain by the caller. */
-  async commented(m: { project: string; n: number; who: string; text: string }) {
-    const them = [...this.all.values()].filter(o => checkout(o.repo) === norm(m.project) && Number(o.doing?.match(/^#(\d{1,9})\b/)?.[1]) === m.n)
+  async commented(m: { project: string; n: number; who: string; text: string; at: number }) {
+    const them = [...this.all.values()].filter(o => checkout(o.repo) === norm(m.project) && o.task?.n === m.n && o.task.at < m.at)
     const from = `${m.who} on #${m.n}`
+    for (const o of them) o.task = { n: m.n, at: m.at }
     for (const o of them) this.post(o, { kind: 'say', origin: 'board', from, sender: '', text: m.text }, `${m.who} commented on #${m.n}, the task you are on: ${under(m.text, '  > ')}`)
     this.save(...them)
     if (them.length) this.keepSaid(them[0].repo, { from, to: them.map(o => this.tag(o)), kind: 'say', text: m.text })
@@ -1299,12 +1344,16 @@ export class Sessions {
     return this.store.setting('handoffs') === 'trusted'
   }
 
-  private drain(s: Session, got: Message[], ack?: number) {
+  private drain(s: Session, got: Message[], ack?: number, room = ROOM) {
     const now = this.now()
-    const all = ack === undefined ? s.inbox.splice(0) : s.inbox.filter(m => (m.tries ?? 0) < TRIES && now - (m.sent ?? 0) >= RESEND)
+    const all = ack === undefined ? [...s.inbox] : s.inbox.filter(m => (m.tries ?? 0) < TRIES && now - (m.sent ?? 0) >= RESEND)
     if (!all.length) return ''
+    // As much as fits, one at least; the others come with its next step.
+    const fits = all.findIndex((_, i) => i > 0 && all.slice(0, i + 1).reduce((n, m) => n + m.line.length, 0) > room)
+    if (fits > 0) all.length = fits
+    if (ack === undefined) s.inbox = s.inbox.filter(m => !all.includes(m))
     for (const m of all) Object.assign(m, { tries: (m.tries ?? 0) + 1, sent: now })
-    got.push(...all.map(({ line, tries, sent, wide, back, ...m }) => m))
+    got.push(...all.map(({ line, tries, sent, wide, back, friend, of, ...m }) => m))
     const part = (ms: typeof all, footer: string) => (ms.length ? [...ms.map(m => `- ${['friend', 'yap', 'board'].includes(m.origin) ? m.line : under(m.line)}`), footer] : [])
     const people = this.pals(s)
     const close = all.filter(m => m.origin === 'friend' && this.pal(m, people))
@@ -1324,7 +1373,7 @@ export class Sessions {
     return (this.away?.people(checkout(s.repo)) ?? []).filter(p => p.together)
   }
   private pal(m: Message, people: ReturnType<Away['people']>) {
-    return people.find(p => m.from.startsWith(`session @${p.slug}/`))
+    return people.find(p => p.id === (m as Session['inbox'][number]).friend)
   }
 
   /** Live sessions, for `yap sessions`. */
@@ -1376,6 +1425,7 @@ export class Sessions {
       path: input.tool_input?.file_path ?? input.tool_input?.notebook_path,
       continuing: input.stop_hook_active === true,
       terminal: input.terminal,
+      once: input.once,
       ack,
     }
     // Codex edits through apply_patch: the files are named inside the patch, one verb each.
@@ -1400,7 +1450,8 @@ export class Sessions {
   async yap(verb: Verb, call: Call): Promise<Answer> {
     if (verb === 'leave') {
       const s = this.all.get(String(call.session ?? ''))
-      if (s && call.ack !== undefined) s.inbox = s.inbox.filter(m => m.seq > call.ack!)
+      // Never asked anything, it read nothing, whatever its hook printed.
+      if (s?.used && call.ack !== undefined) s.inbox = s.inbox.filter(m => m.seq > call.ack!)
       this.forget(String(call.session ?? ''))
       return {}
     }
@@ -1413,9 +1464,11 @@ export class Sessions {
     const s = await this.touch(call)
     if (!s) return {}
     if (call.ack !== undefined) s.inbox = s.inbox.filter(m => m.seq > call.ack!)
+    if (call.once) s.once = true
+    if (verb !== 'join' && verb !== 'idle') s.used = true
     if (verb === 'join' || verb === 'turn' || (verb === 'idle' && !call.continuing)) this.pick(s)
     const got: Message[] = []
-    const a = await this.answer(verb, call, s, () => this.drain(s, got, call.ack))
+    const a = await this.answer(verb, call, s, room => this.drain(s, got, call.ack, room))
     // Mail at the end of a turn is a reason to carry on, so the turn isn't over.
     if (verb === 'idle') s.busy = !!a.context
     else if (['turn', 'will-run', 'ran', 'will-edit', 'edited'].includes(verb)) s.busy = true
@@ -1424,13 +1477,15 @@ export class Sessions {
     return got.length ? { ...out, messages: got, seq: Math.max(...got.map(m => m.seq)) } : out
   }
 
-  private async answer(verb: Verb, call: Call, s: Session, drain: () => string): Promise<Answer> {
+  private async answer(verb: Verb, call: Call, s: Session, drain: (room?: number) => string): Promise<Answer> {
     const both = (...parts: string[]) => parts.filter(Boolean).join('\n\n')
+    // Messages first: were it cut after all, what everybody can look up goes.
+    const start = (about: string): Answer => ({ context: both(drain(ROOM - about.length), about) })
     const arrived = (mail: string): Answer => (mail ? { context: mail, notice: 'yap: a message arrived' } : {})
 
     if (verb === 'join') {
       if (call.name && !s.name) s.name = this.unique(s, slug(call.name))
-      return { context: both(this.overview(s), drain()) }
+      return start(this.overview(s))
     }
 
     // About to end its turn: what came in while it worked is read now, not after the user's next prompt. Once a
@@ -1451,7 +1506,7 @@ export class Sessions {
       if (!call.prompt?.startsWith(BACKGROUND)) s.woken = 0
       // The overview once (a session yap missed at start gets it on its first turn), then only what is new, so a
       // quiet repo, or a neighbour merely working, costs no context.
-      return { context: both(s.told ? this.news(s) : this.overview(s), drain()) }
+      return start(s.told ? this.news(s) : this.overview(s))
     }
 
     if (verb === 'ran') {
