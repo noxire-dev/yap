@@ -1716,6 +1716,10 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.match(await glance('start'), /half done/)
   await glance('end')
   assert.equal(reg.waiting()[0].read, undefined)
+  // The same for one that does not ack, as an agent over MCP.
+  assert.match((await reg.yap('join', { session: 'dddd4444', cwd: '/repo' })).context!, /half done/)
+  await reg.yap('leave', { session: 'dddd4444' })
+  assert.equal(reg.waiting()[0].read, undefined)
   const real = as('bbbb2222')
   assert.match(await real('start'), /half done/)
   await real('prompt', 'go')
