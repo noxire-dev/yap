@@ -14,6 +14,8 @@ import { Relays, remote } from './bridge'
 import { Chats } from './chat'
 import { Dialog } from './dialog'
 import { Friends } from './friends'
+import { Idle } from './idle'
+import { BoardWatch } from './watch'
 import { AnyPanes, Herdr, HerdrCore } from './herdr'
 import { own, spawn } from './start'
 import { login } from './startup'
@@ -82,7 +84,8 @@ await crew.recover()
 const watch = () => void crew.watch().catch(() => {})
 watch()
 setInterval(watch, 60_000)
-const sessions = new Sessions(ws, store, Date.now, new AnyPanes([new HerdrCore(), new Herdr()]), new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
+const idle = new Idle()
+const sessions = new Sessions(ws, store, Date.now, new AnyPanes([idle, new HerdrCore(), new Herdr()]), new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
 
 // The browsers `yap pair` let in, and the one line out to the relay they come through.
 /** Whole or not at all: it holds keys. */
@@ -123,6 +126,8 @@ const friends = new Friends({
   file: secretFile('friends.json'),
   name: userInfo().username,
 })
+
+new BoardWatch({ sessions, projects: () => store.projects(), tracker: new Rinai() }).start()
 
 // This server runs shell commands, so a web page must not be able to drive it:
 // refuse anything not addressed to localhost or sent from another origin.
@@ -256,6 +261,22 @@ server.reload({
         }
       },
     },
+    // An idle Claude Code session's own ear (src/idle.ts): held until there is a message for it. 200: the line to wake
+    // it with. 204: nothing yet, ask again. 410: stop asking.
+    '/api/hook/wait': {
+      POST: async (req, server) => {
+        if (denied(req)) return new Response(null, { status: 403 })
+        server.timeout(req, 0)
+        const input: any = await req.json().catch(() => ({}))
+        const pid = Number(new URL(req.url).searchParams.get('pid'))
+        const over = new Response(null, { status: 410 })
+        if (!settings().wake || !(await idle.stays(pid))) return over
+        const m = sessions.mail(String(input.session_id ?? ''), pid)
+        if ('over' in m) return over
+        const got = m.wake ?? (await idle.hold(String(input.session_id), req.signal))
+        return got === null ? over : got === undefined ? new Response(null, { status: 204 }) : new Response(got)
+      },
+    },
     // YAP (docs/yap.md): the same as the hooks, in plain verbs and answers, for any agent.
     '/yap': api(() => ({ ...PROTOCOL, verbs: ALL })),
     // What happens in a repo as it happens, for a harness: who joins, leaves and edits, notes, and messages to
@@ -293,7 +314,7 @@ server.reload({
     },
     '/api/app': api(() => {
       return {
-        version, startedAt, pid: process.pid, name: computer(), relays: relays.list(), friends: friends.list(), me: friends.name(), agents: desk.agents(),
+        version, startedAt, pid: process.pid, name: computer(), relays: relays.list(), friends: friends.list(), waiting: sessions.waiting(), me: friends.name(), agents: desk.agents(),
         projects: store.projects().map(p => ({ setup: '', dev: '', ...p })), settings: settings(), login: startsAtLogin(), tray: trayOn(),
         // What this computer can't do, the window doesn't offer.
         system: process.platform,
@@ -372,6 +393,10 @@ server.reload({
     '/api/friends/join': { POST: api((_, b) => friends.join(String(b.invite ?? ''), b.me === undefined ? undefined : String(b.me))) },
     '/api/friends/:id': { DELETE: api(req => friends.remove(req.params.id)) },
     '/api/friends/:id/share': { POST: api((req, b) => friends.share(req.params.id, Number(b.project), b.on === true)) },
+    // `on`: their agents may ask ours for work there without this person's yes each time. Turning it on asks on the screen.
+    '/api/friends/:id/together': { POST: api((req, b) => friends.together(req.params.id, Number(b.project), b.on === true)) },
+    // What waits for whoever works in a repo next, and for friends whose computer is off.
+    '/api/waiting/:id': { DELETE: api(req => sessions.withdraw(req.params.id)) },
     '/api/notes': {
       GET: api(req => sessions.notes(new URL(req.url).searchParams.get('cwd') ?? '')),
       POST: api((_, b) => sessions.note({ from: b.from || undefined, cwd: String(b.cwd ?? ''), text: String(b.text ?? ''), replaces: b.replaces == null ? undefined : Number(b.replaces) })),
@@ -390,7 +415,7 @@ server.reload({
       }),
     },
     '/api/notes/:id': { DELETE: api((req, b) => sessions.unnote(String(b.cwd ?? ''), Number(req.params.id))) },
-    '/api/say': { POST: api((_, b) => sessions.say({ from: b.from || undefined, cwd: String(b.cwd ?? ''), text: String(b.text ?? ''), to: b.to || undefined, kind: b.kind || undefined, re: b.re || undefined, repo: b.repo || undefined, via: b.via || undefined })) },
+    '/api/say': { POST: api((_, b) => sessions.say({ from: b.from || undefined, cwd: String(b.cwd ?? ''), text: String(b.text ?? ''), to: b.to || undefined, kind: b.kind || undefined, re: b.re || undefined, repo: b.repo || undefined, via: b.via || undefined, next: b.next === true })) },
 
     // Opening is idempotent: the project for the repo that path sits in, new or not.
     '/api/projects': { POST: api((_, b) => crew.openProject(String(b.path ?? ''), b.init === true)) },

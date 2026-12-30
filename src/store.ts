@@ -19,6 +19,7 @@ export class SqliteStore implements Store {
     db.run('CREATE TABLE IF NOT EXISTS chat (id TEXT PRIMARY KEY, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS spawn (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS to_user (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)')
+    db.run('CREATE TABLE IF NOT EXISTS waiting (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS said (n INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL)')
     db.run('CREATE TABLE IF NOT EXISTS answer (browser TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL, data TEXT, PRIMARY KEY (browser, id))')
     db.run('CREATE INDEX IF NOT EXISTS answer_at ON answer (at)')
@@ -98,6 +99,11 @@ export class SqliteStore implements Store {
   saveAnswer = (browser: string, id: string, at: number, data: string | null) =>
     void this.db.query('INSERT OR REPLACE INTO answer (browser, id, at, data) VALUES (?, ?, ?, ?)').run(browser, id, at, data)
   dropAnswers = (before: number) => void this.db.query('DELETE FROM answer WHERE at < ?').run(before)
+
+  waiting = () => (this.db.query('SELECT data FROM waiting ORDER BY n').all() as { data: string }[]).map(r => r.data)
+  saveWaiting = (id: string, data: string) =>
+    void this.db.query('INSERT INTO waiting (id, data) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET data = excluded.data').run(id, data)
+  dropWaiting = (id: string) => void this.db.query('DELETE FROM waiting WHERE id = ?').run(id)
 
   spawns = () => (this.db.query('SELECT data FROM spawn ORDER BY n').all() as { data: string }[]).map(r => r.data)
   setting = (key: string) => (this.db.query('SELECT value FROM setting WHERE key = ?').get(key) as { value: string } | null)?.value ?? null

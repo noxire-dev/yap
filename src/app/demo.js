@@ -21,8 +21,13 @@ const SCENES = {
   long: () => [agent('Outcome-first-rewrite-of-the-onboarding-and-every-email-it-sends in all eleven languages, with tests', 'enterprise-customer-portal-frontend-monorepo', '', [LONG])],
 }
 const FRIENDS = [
-  { id: 'f1', name: 'Mika', slug: 'mika', at: m(3000), on: true, ended: false, projects: [{ key: 'k1', id: 1, name: 'shop', mine: true, theirs: true }, { key: 'k9', id: null, name: 'shop-mobile', mine: false, theirs: true }], sessions: [{ project: 'shop', name: 'cart', doing: 'moving the cart to the new cookie', busy: true }, { project: 'shop', name: 'checkout', doing: '', busy: false }] },
-  { id: 'f2', name: 'Noor', slug: 'noor', at: m(9000), on: false, ended: false, projects: [{ key: 'k3', id: 3, name: 'website', mine: true, theirs: false }], sessions: [] },
+  { id: 'f1', name: 'Mika', slug: 'mika', at: m(3000), on: true, ended: false, waiting: 0, projects: [{ key: 'k1', id: 1, name: 'shop', mine: true, theirs: true, together: true }, { key: 'k9', id: null, name: 'shop-mobile', mine: false, theirs: true }], sessions: [{ project: 'shop', name: 'cart', doing: 'moving the cart to the new cookie', busy: true }, { project: 'shop', name: 'checkout', doing: '', busy: false }] },
+  { id: 'f2', name: 'Noor', slug: 'noor', at: m(9000), on: false, ended: false, waiting: 1, projects: [{ key: 'k3', id: 3, name: 'website', mine: true, theirs: false }], sessions: [] },
+]
+const WAITING = [
+  { id: 'w1', repo: 'C:/Users/sam/code/shop', kind: 'say', from: 'session @auth', to: 'next', at: m(42), text: 'The cookie is renamed and both names are read. What is left:\n\n- take the old name out once the cart is merged\n- `npm test` has one slow case in `session.test.ts`, which is not ours\n- the docs still show the old name' },
+  { id: 'w2', repo: 'C:/Users/sam/code/website', kind: 'question', from: 'session @paint', to: 'Noor', at: m(18), text: 'Which of the two greens is the one in the logo?' },
+  { id: 'w3', repo: 'C:/Users/sam/code/shop', kind: 'say', from: 'session @mika/cart', to: 'next', at: m(190), read: { by: 'auth', at: m(150) }, text: 'The cart reads the session once a page now.' },
 ]
 const SAID = [
   [1, 'website', 'paint', ['type'], 'say', 'Go ahead, I am done in that file.'],
@@ -63,7 +68,8 @@ export function play(scene) {
       { relay: RINAI, name: 'Rinai', page: 'https://rinai.dev/agents', connected: up, browsers: BROWSERS.map(b => ({ ...b, on: b.on && up })) },
       { relay: scene === 'long' ? 'https://a-relay-with-quite-a-long-name.infrastructure.example.com' : 'https://relay.example.com', name: scene === 'long' ? 'a-relay-with-quite-a-long-name.infrastructure.example.com' : 'relay.example.com', page: null, connected: true, browsers: [] },
     ],
-    agents: (SCENES[scene] ?? working)(), projects: scene === 'first' ? [] : PROJECTS, settings: { spawns: 3, notify: 'asks', awake: true },
+    agents: (SCENES[scene] ?? working)(), projects: scene === 'first' ? [] : PROJECTS, settings: { spawns: 3, notify: 'asks', awake: true, wake: true },
+    waiting: scene === 'friends' ? structuredClone(WAITING) : [],
   }
   let changed = () => {}
   return {
@@ -81,6 +87,8 @@ export function play(scene) {
       if (path === 'friends/join') return await wait(300), data.friends.push(structuredClone(FRIENDS[0])), { id: 'f1', name: 'Mika', project: 'shop', here: true }
       if (path.endsWith('/share')) for (const f of data.friends) for (const p of f.projects) if (p.id === body.project) p.mine = body.on
       if (path.startsWith('friends/') && method === 'DELETE') data.friends = data.friends.filter(f => f.id !== path.split('/')[1])
+      if (path.startsWith('waiting/')) return (data.waiting = data.waiting.filter(w => w.id !== path.split('/')[1])), {}
+      if (path.endsWith('/together')) for (const f of data.friends) for (const p of f.projects) if (p.id === body.project) p.together = body.on
       if (path === 'said') return scene === 'first' ? [] : scene === 'friends' ? structuredClone([{ at: m(2), project: 'shop', from: 'mika/cart', to: ['auth'], kind: 'say', text: 'Yes, in `cart.ts`. I will read both names until yours is merged.' }, { at: m(3), project: 'shop', from: 'auth', to: ['mika/cart'], kind: 'question', text: 'Does the cart read the session cookie? I am renaming it.' }, ...SAID]) : structuredClone(SAID)
       if (path === 'browsers/offer' && method === 'POST') {
         await wait(scene === 'slow' ? 60_000 : 300)

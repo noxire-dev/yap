@@ -17,6 +17,8 @@ export const SETTINGS = {
   notify: 'all' as 'all' | 'asks' | 'off',
   /** The computer does not sleep while an agent works. */
   awake: true,
+  /** An idle agent is woken to read a message, not only at the person's next word. */
+  wake: true,
 }
 export type Settings = typeof SETTINGS
 
@@ -42,6 +44,9 @@ export function setSettings(patch: Record<string, unknown>): Settings {
     } else if (key === 'awake') {
       if (typeof value !== 'boolean') throw new Error('awake is true or false')
       next.awake = value
+    } else if (key === 'wake') {
+      if (typeof value !== 'boolean') throw new Error('wake is true or false')
+      next.wake = value
     } else throw new Error(`no setting ${key}; there are ${Object.keys(SETTINGS).join(', ')}`)
   }
   mkdirSync(home, { recursive: true })

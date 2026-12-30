@@ -91,6 +91,18 @@ export class Rinai implements Tracker {
     return null
   }
 
+  async comments(repo: string, n: number, since: number) {
+    const all: any[] = await (await this.github(`/repos/${repo}/issues/${n}/comments?per_page=100&since=${new Date(since).toISOString()}`)).json()
+    return all.map(c => {
+      // Rinai's own mark, on the first line, after a goal's health if there is one (issues/src/agent-mark.ts).
+      const mark = String(c.body ?? '').match(/^(?:<!--[^>]*-->[ \t]*)?<!--[ \t]*rinai:agent[ \t]+([\w.-]{1,32})[ \t]*-->/)
+      return {
+        id: Number(c.id), by: String(c.user?.login ?? 'somebody'), writes: ['OWNER', 'MEMBER', 'COLLABORATOR'].includes(c.author_association),
+        ...(mark ? { agent: mark[1] } : {}), text: String(c.body ?? '').replace(/<!--[\s\S]*?-->/g, '').trim(), at: Date.parse(c.created_at),
+      }
+    })
+  }
+
   /** Cached with the token it was read with: `gh auth switch` is a different person. */
   private login?: { token: string; login: string }
   async me() {

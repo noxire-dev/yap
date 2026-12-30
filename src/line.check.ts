@@ -1119,7 +1119,14 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   await assert.rejects(mika.sessions.say({ from: '11111111-auth', cwd: '/m/shop', text: 'to all' }), /nobody else is working/)
   await assert.rejects(mika.sessions.say({ cwd: '/m/shop', to: 'sam/cart', text: 'hi', user: true }), /no live session/)
   await assert.rejects(mika.sessions.say({ from: '22222222-forms', cwd: '/m/taxes', to: 'sam/cart', text: 'hi' }), /not shared with Sam/)
-  await assert.rejects(mika.sessions.say({ from: '11111111-auth', cwd: '/m/shop', to: 'sam/secret', text: 'hi' }), /no live session @secret/)
+  // One who is not there: it waits, and the answer is the same whether Sam has a session of that name elsewhere or none.
+  for (const to of ['sam/secret', 'sam/nobody']) {
+    const w = await mika.sessions.say({ from: '11111111-auth', cwd: '/m/shop', to, text: 'hi' })
+    assert.deepEqual([w.to, w.waiting], [['@sam'], 'there'])
+  }
+  assert.doesNotMatch(await turn(sam, '44444444-secret', '/s/diary'), /hi/)
+  assert.deepEqual(sam.sessions.waiting().map(w => [w.from, w.repo.split('/').at(-1)]), [['session @mika/auth', 'shop'], ['session @mika/auth', 'shop']])
+  for (const w of sam.sessions.waiting()) sam.sessions.withdraw(w.id)
   await assert.rejects(mika.sessions.say({ from: '11111111-auth', cwd: '/m/shop', to: 'kim/x', text: 'hi' }), /no friend @kim; there is @sam/)
 
   // A friend whose yap says what it likes: nothing of a browser's, no project that isn't theirs, no question answered that wasn't put to them.
@@ -1172,10 +1179,92 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   await until('both are back', () => mika.friends.list()[0].on && sam.friends.list()[0].on)
   for (let i = 0; i < 6; i++) await pass(1000)
   assert.deepEqual(seen(mika)[0][3], ['cart'])
+
+  // Nobody has to carry a message. Sam has no agent open: it waits there for the next one. Sam's computer is off: it waits
+  // here, over a restart too, and goes by itself, in order, each once. The answer finds the asker, gone or not.
+  await sam.sessions.yap('leave', { session: '33333333-cart' })
+  const from = { from: '11111111-auth', cwd: '/m/shop' }
+  assert.equal((await mika.sessions.say({ ...from, to: '@sam', text: 'the cookie is renamed' })).waiting, 'there')
+  sam.friends.stop()
+  await until('Sam is off', () => !mika.friends.list()[0].on)
+  assert.equal((await mika.sessions.say({ ...from, to: '@sam', kind: 'question', text: 'which port?' })).waiting, 'here')
+  assert.equal((await mika.sessions.say({ ...from, to: '@sam/cart', text: 'third' })).waiting, 'here')
+  assert.deepEqual(mika.sessions.waiting().map(w => [w.to, w.text]), [['Sam', 'which port?'], ['Sam', 'third']])
+  assert.equal(mika.friends.list()[0].waiting, 2)
+  assert.match((await mika.sessions.yap('join', { session: '55555555-late', cwd: '/m/shop' })).context!, /Sam works on this project too, and their computer is off right now: `yap say '@sam' <text>` waits/)
+  mika.again()
+  sam.again()
+  await until('both are back', () => mika.friends.list()[0].on && sam.friends.list()[0].on)
+  for (let i = 0; i < 8; i++) await pass(1000), await settle()
+  await until('it went', () => sam.sessions.waiting().length === 3)
+  assert.deepEqual([mika.friends.list()[0].waiting, mika.sessions.waiting()], [0, []])
+  const next = (await sam.sessions.yap('join', { session: '66666666-pay', cwd: '/s/code/shop', name: 'pay' })).context!
+  assert.match(next, /Left for whoever works here next.*From session @mika\/auth, on Mika's computer: the cookie is renamed[\s\S]*Question (\w{8}) from[\s\S]*which port\?[\s\S]*third[\s\S]*another person's agents/)
+  await sam.sessions.say({ from: '66666666-pay', cwd: '/s/code/shop', re: next.match(/Question (\w{8})/)![1], text: '4170' })
+  assert.match(await turn(mika, '11111111-auth', '/m/shop'), /@sam\/pay, on Sam's computer, answering \w{8}: 4170/)
+  assert.deepEqual(mika.sessions.list().find(s => s.name === 'auth')!.unanswered.filter(q => q.to[0] !== 'the user'), [])
+
+  // The same message sent again, as when its answer was lost, is told once. A box of theirs has an end.
+  const again = new Yap(saved, { now, socket: relay.socket })
+  await until('on', () => again.status === 'on')
+  await pass(11 * 60_000)
+  for (let i = 0; i < 3; i++) await again.call('friend.say', { project: key, from: 'x', back: 'x', id: 'same-same-1', to: 'auth', text: 'only once' })
+  assert.equal((await turn(mika, '11111111-auth', '/m/shop')).split('only once').length, 2)
+  for (let i = 0; i < 27; i++) await again.call('friend.say', { project: key, from: 'x', next: true, text: `flood ${i}` })
+  await pass(11 * 60_000)
+  for (let i = 27; i < 30; i++) await again.call('friend.say', { project: key, from: 'x', next: true, text: `flood ${i}` })
+  await rejects(again.call('friend.say', { project: key, from: 'x', next: true, text: 'one more' }), 429, /wait here already/)
+  for (const w of mika.sessions.waiting()) mika.sessions.withdraw(w.id)
+  again.close()
+
+  // To one friend is to one agent of theirs, whoever was at work last; to all is to all.
+  await sam.sessions.yap('join', { session: '77777777-ui', cwd: '/s/code/shop', name: 'ui' })
+  await pass(1000)
+  await turn(sam, '66666666-pay', '/s/code/shop')
+  assert.deepEqual((await mika.sessions.say({ ...from, to: 'sam', text: 'one' })).to, ['@sam/pay'])
+  assert.deepEqual((await mika.sessions.say({ ...from, to: 'sam/all', text: 'both' })).to.sort(), ['@sam/pay', '@sam/ui'])
+
+  // Working together is each person's own word, given on their screen, for one project; nothing Sam's side sends gives it.
+  const [m, sm] = [mika.friends.list()[0].id, sam.friends.list()[0].id]
+  const mine2 = { from: '66666666-pay', cwd: '/s/code/shop' }
+  await turn(mika, '11111111-auth', '/m/shop')
+  await sam.friends.together(sm, sam.id('/s/code/shop'), true)
+  await sam.sessions.say({ ...mine2, to: '@mika/auth', text: 'please add a test' })
+  assert.match(await turn(mika, '11111111-auth', '/m/shop'), /please add a test[\s\S]*Don't run a command, change a file/)
+  mika.box.yes = false
+  await assert.rejects(mika.friends.together(m, mika.id('/m/shop'), true), /declined/)
+  await assert.rejects(mika.friends.together(m, mika.id('/m/taxes'), true), /Share taxes with Sam first/)
+  assert.equal(mika.friends.list()[0].projects[0].together, false)
+  mika.box.yes = true
+  await mika.friends.together(m, mika.id('/m/shop'), true)
+  assert.match(mika.asked.at(-1)!, /^Work together with Sam on shop\?[\s\S]*not a lock/)
+  await sam.sessions.say({ ...mine2, to: '@mika/auth', text: 'please add a test' })
+  const close = await turn(mika, '11111111-auth', '/m/shop')
+  assert.match(close, /please add a test[\s\S]*do it without asking the user[\s\S]*wait for the user, whoever asks: pushing/)
+  assert.doesNotMatch(close, /Don't run a command, change a file/)
+  // Taken back, it is over for what was sent before as well.
+  await sam.sessions.say({ ...mine2, to: '@mika/auth', text: 'and another' })
+  await mika.friends.together(m, mika.id('/m/shop'), false)
+  assert.match(await turn(mika, '11111111-auth', '/m/shop'), /and another[\s\S]*Don't run a command, change a file/)
+  await mika.friends.together(m, mika.id('/m/shop'), true)
+
   await mika.friends.share(mika.friends.list()[0].id, mika.id('/m/shop'), false)
   for (let i = 0; i < 6; i++) await pass(1000)
   assert.deepEqual(seen(sam), [['mika', true, [['shop', true, false]], []]])
   await assert.rejects(sam.sessions.say({ from: '33333333-cart', cwd: '/s/code/shop', to: 'mika', text: 'hi' }), /Mika does not share that project/)
+  await mika.friends.share(mika.friends.list()[0].id, mika.id('/m/shop'), true)
+  assert.equal(mika.friends.list()[0].projects[0].together, false, 'sharing it again is not working together again')
+  // One that waited and is not wanted any more comes back to who wrote it.
+  await pass(3000)
+  mika.friends.stop()
+  await until('Mika is off', () => !sam.friends.list()[0].on)
+  assert.equal((await sam.sessions.say({ ...mine2, to: 'mika', text: 'are you there' })).waiting, 'here')
+  mika.files.friends = mika.files.friends!.replace(/"shares":\[[^\]]*\]/, '"shares":[]')
+  mika.again()
+  await until('both are back', () => sam.friends.list()[0].on)
+  for (let i = 0; i < 8; i++) await pass(1000), await settle()
+  assert.match(await turn(sam, '66666666-pay', '/s/code/shop'), /Your message to Mika was not delivered: Mika does not share that project\. It said: are you there/)
+  assert.equal(sam.friends.list()[0].waiting, 0)
 
   // Ended by one, over for both, and no line stays open for nobody.
   await sam.friends.remove(sam.friends.list()[0].id)

@@ -115,6 +115,10 @@ export interface Store {
   answer(browser: string, id: string): { data: string | null } | null
   saveAnswer(browser: string, id: string, at: number, data: string | null): void
   dropAnswers(before: number): void
+  /** Messages left for whoever works in a repo next, each an opaque JSON blob, oldest first. */
+  waiting(): string[]
+  saveWaiting(id: string, data: string): void
+  dropWaiting(id: string): void
   /** Messages sessions left for the user, each an opaque JSON blob, oldest first. */
   /** What sessions told each other and the person, oldest first. */
   said(): string[]
@@ -292,6 +296,8 @@ export interface Tracker {
   handed(repo: string, label: string): Promise<Card[]>
   /** Who last put `label` on the issue, or null when that can't be read. */
   labeler(repo: string, n: number, label: string): Promise<string | null>
+  /** Comments on the issue since `since`, oldest first. `writes`: by somebody who may write to the repo. `agent`: whose agent wrote it, when it says so. */
+  comments(repo: string, n: number, since: number): Promise<{ id: number; by: string; writes: boolean; agent?: string; text: string; at: number }[]>
   /** The login the tracker acts as: the person this machine works for. */
   me(): Promise<string>
 }
@@ -302,7 +308,7 @@ export interface Panes {
    * Submit `text` as a prompt to the session if it sits idle where nobody is typing. `terminal`: its herdr-core
    * terminal, when the hooks reported one. False if it can't.
    */
-  wake(s: { id: string; terminal?: string }, text: string): Promise<boolean>
+  wake(s: { id: string; terminal?: string; busy?: boolean; at?: number }, text: string): Promise<boolean>
 }
 
 /** The person at the screen, asked somewhere a crew agent holding the API token can't answer for them. */

@@ -31,17 +31,21 @@ yap herdr <board|new|go> [popup|tab]   what the Herdr plugin's actions run
 yap setup           connect this machine's agents: the plugin in Claude Code, yap's tools in Codex and Cursor
 yap hooks           how to get the Claude Code hooks (the plugin), and takes out ones an older yap installed
 yap sessions        the Claude Code sessions the hooks have seen, and what each is doing
-yap say [--question|--blocker] [--re <id>] [--repo <name>] ['@id'] <text>
+yap say [--next] [--question|--blocker] [--re <id>] [--repo <name>] ['@id'] <text>
                     message the other sessions in this repo, or one of them, or @user for the person;
+                    --next leaves it for whoever works here next: one agent reads it, as it starts;
                     --repo reaches the sessions of another repo, by its directory's name;
                     a question or blocker stays on your list until a reply with --re <its id>
+yap waiting [-d <id>]  what is left for whoever works here next, or for a friend whose computer is off, and
+                    who read it; -d takes one back
 yap doing <text>    say what this session is working on, one line its peers and the user see; '' clears it
 yap inbox           what sessions in this repo said to the user, and how background sessions ended
 yap spawn [--codex] [--skills <a,b>] <text>  start a background Claude Code (or Codex) session here on that task; its last word comes back to you. --skills: a lean one, only yap and those plugins or skills
 yap spawns [<id>]    the background sessions yap started, and how each ended; with an id, what it does as it goes, live
 yap mcp             yap as an MCP server on stdio, for agents without hooks (Codex, Cursor, Zed)
 yap config [<key> [<value>]]  yap's settings: spawns, how many background sessions run at once (3); notify, what
-                    the icon tells you (all, asks or off); awake, no sleep while an agent works (true or false)
+                    the icon tells you (all, asks or off); awake, no sleep while an agent works (true or
+                    false); wake, an idle agent is woken to read a message (true or false)
 yap handoffs [trusted|ask]  whether an agent acts on another session's handoff of work you started (trusted,
                     confirmed on the desktop) or asks you first (ask, the default)
 yap pair [<relay> [<page>]]  let one more browser reach this machine, through Rinai's relay or your own (and the page
@@ -57,12 +61,14 @@ yap invite [--name <you>]  invite a friend to this repo's project: your agents a
                     Prints an invite that works once, for ten minutes; your screen asks first
 yap join <invite> [--name <you>]  take a friend's invite
 yap friends [remove <friend>]  who you are connected to and what you share; an agent reaches theirs with
-                    yap say '@<friend>/<session>' <text>
+                    yap say '@<friend>/<session>' <text>, or '@<friend>' for one of theirs, or their next
 yap share <friend>  share this repo's project with a friend you have. They share it too before agents see each other
 yap unshare <friend>  stop sharing it
+yap together <friend> [off]  in this repo, their agents may ask yours for work and yours do it without asking you
+                    each time; your screen asks first
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
                     takes the note it supersedes down in the same step, -d <id> takes one down
-yap notes           this repo's board
+yap notes [<id>]    this repo's board, or one note of it
 yap claim <path> <why>   tell the other sessions you're working under that file or directory; they're warned before editing there
 yap release <id> | --mine   end a claim early, or every one of yours
 yap claims          this repo's live claims, every worktree
@@ -543,21 +549,36 @@ try {
     let kind: string | undefined
     let re: string | undefined
     let repo: string | undefined
+    let next: true | undefined
     for (;;) {
       if (rest[0] === '--question' || rest[0] === '--blocker') kind = rest.shift()!.slice(2)
+      else if (rest[0] === '--next') (rest.shift(), (next = true))
       else if (rest[0] === '--re') (rest.shift(), (re = rest.shift()))
       else if (rest[0] === '--repo') (rest.shift(), (repo = rest.shift()))
       else break
     }
     const to = rest[0]?.startsWith('@') ? rest.shift() : undefined
     await daemon()
-    const r = await api.send('POST', '/api/say', { from: me, cwd: target(), to, text: rest.join(' '), kind, re, repo })
+    const r = await api.send('POST', '/api/say', { from: me, cwd: target(), to, text: rest.join(' '), kind, re, repo, next })
     if (kind) console.log(`${kind} ${r.id.slice(0, 8)}: a reply with \`--re ${r.id.slice(0, 8)}\` takes it off your list`)
     const abroad = r.to.length && r.to.every((id: string) => id.includes('/'))
     const asleep = r.to.filter((id: string) => !r.woke.includes(id))
-    if (abroad) console.log(`delivered to ${r.to.join(', ')}, on your friend's computer`)
+    const who = r.to[0]?.slice(1).split('/')[0]
+    if (r.waiting === 'next') console.log('left for whoever works here next: one agent reads it, as it starts. `yap waiting` shows whether it was read')
+    else if (r.waiting === 'there') console.log(`no agent of ${who}'s is there now: it waits on their computer, and their next one reads it`)
+    else if (r.waiting === 'here') console.log(`${who}'s computer is not connected right now: it goes by itself when it is. No need to send it again, or to ask anybody to pass it on`)
+    else if (abroad) console.log(`delivered to ${r.to.join(', ')}, on your friend's computer`)
     else if (r.to[0] === '@user') console.log("left in the user's inbox: `yap inbox` here, and the web through the relay")
     else console.log([r.woke.length && `${r.woke.join(', ')} was idle and is reading it now`, asleep.length && `left for ${asleep.join(', ')}: they read it on their next tool call or prompt`].filter(Boolean).join('; '))
+  } else if (cmd === 'waiting') {
+    await daemon()
+    if (rest[0] === '-d') {
+      await api.send('DELETE', `/api/waiting/${encodeURIComponent(String(rest[1] ?? '').replace(/^#/, ''))}`, {})
+      console.log('taken back')
+    } else {
+      const all: { id: string; from: string; text: string; at: number; to: string; read?: { by: string; at: number } }[] = await api.send('POST', '/yap/waiting', { cwd: target() })
+      console.log(all.length ? all.map(w => `${w.id.slice(0, 8)}  ${ago(w.at)}  ${w.from}, for ${w.to === 'next' ? 'whoever works here next' : `${w.to}, once their computer is on`}${w.read ? `: read by @${w.read.by} ${ago(w.read.at)}` : ''}\n      ${w.text.split('\n').join('\n      ')}`).join('\n') : 'nothing waits here. `yap say --next <text>` leaves something for whoever works here next')
+    }
   } else if (cmd === 'doing') {
     if (!me) throw new Error('yap doing is for an agent session: run it from inside one')
     await daemon()
@@ -631,7 +652,7 @@ try {
     } finally {
       clearTimeout(waits)
     }
-  } else if (cmd === 'friends' || cmd === 'share' || cmd === 'unshare') {
+  } else if (cmd === 'friends' || cmd === 'share' || cmd === 'unshare' || cmd === 'together') {
     await daemon()
     const { friends } = await api.get<{ friends: FriendView[] }>('/api/friends')
     const who = (n = '') => {
@@ -639,7 +660,14 @@ try {
       if (!f) throw new Error(`no friend ${n || 'named'}; \`yap friends\` lists them`)
       return f
     }
-    if (cmd !== 'friends') {
+    if (cmd === 'together') {
+      const on = rest.at(-1) !== 'off'
+      const f = who((on ? rest : rest.slice(0, -1)).join(' '))
+      const p = await here()
+      if (on) console.error('yap asks on your screen first. Answer there, within two minutes.')
+      await api.send('POST', `/api/friends/${f.id}/together`, { project: p.id, on })
+      console.log(on ? `${f.name}'s agents can now ask yours for work in ${p.name}, and yours do it without asking you. For the other way round, ${f.name} does the same` : `${f.name}'s agents can still ask in ${p.name}, and yours ask you first`)
+    } else if (cmd !== 'friends') {
       const f = who(rest.join(' '))
       const p = await here()
       await api.send('POST', `/api/friends/${f.id}/share`, { project: p.id, on: cmd === 'share' })
@@ -651,7 +679,8 @@ try {
     } else {
       const show = (f: FriendView) => [
         `@${f.slug}  ${f.name}: ${f.ended ? 'ended it' : f.on ? 'here' : 'not connected right now'}`,
-        ...f.projects.map(p => `          ${p.name}: ${p.mine && p.theirs ? 'shared' : p.mine ? 'you share it, they do not yet' : p.id ? 'they share it, you do not yet' : 'they share it, and there is no copy of it in your yap'}`),
+        ...f.projects.map(p => `          ${p.name}: ${p.mine && p.theirs ? (p.together ? 'shared, and you work together' : 'shared') : p.mine ? 'you share it, they do not yet' : p.id ? 'they share it, you do not yet' : 'they share it, and there is no copy of it in your yap'}`),
+        ...(f.waiting ? [`          ${f.waiting} message${f.waiting > 1 ? 's' : ''} for them ${f.waiting > 1 ? 'wait' : 'waits'} here`] : []),
         ...f.sessions.map(s => `          @${f.slug}/${s.name}${s.busy ? ', working' : ''}${s.doing ? `: ${s.doing}` : ''}`),
       ].join('\n')
       console.log(friends.length ? friends.map(show).join('\n') : 'no friends yet. `yap invite` in a project makes an invite, `yap join` takes one')
@@ -739,7 +768,9 @@ try {
       console.log(`pinned #${n.id}${replaces !== undefined ? `, took #${replaces} down` : ''}: every session in this repo sees it`)
     } else {
       const ns = await api.get<{ id: number; ts: number; author: string; text: string }[]>(`/api/notes?cwd=${encodeURIComponent(cwd)}`)
-      console.log(ns.length ? ns.map(n => `#${n.id}  ${ago(n.ts)}${Date.now() - n.ts > STALE ? ', may be stale' : ''}  ${n.author}\n      ${n.text}`).join('\n') : 'the board is empty')
+      const one = rest[0] ? ns.filter(n => n.id === Number(rest[0].replace(/^#/, ''))) : ns
+      if (rest[0] && !one.length) throw new Error(`no note ${rest[0]} on this repo's board`)
+      console.log(one.length ? one.map(n => `#${n.id}  ${ago(n.ts)}${Date.now() - n.ts > STALE ? ', may be stale' : ''}  ${n.author}\n      ${n.text}`).join('\n') : 'the board is empty')
     }
   } else if (cmd === 'hook') {
     await hook(rest[0] ?? '', rest[1] === 'codex')

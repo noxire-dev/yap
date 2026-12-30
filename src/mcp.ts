@@ -22,8 +22,13 @@ const TOOLS = [
   {
     name: 'yap_say',
     description:
-      'Message another agent session in this repo (`to`: its name or id, without @; sam/auth for one on a friend\'s computer) or all of them, or the person with `to` "user" (it waits in their inbox, on the web too). `repo` reaches another repo\'s sessions instead, by its directory\'s name. An idle session wakes to read it. `kind` "question" or "blocker" keeps it on your list until someone replies with `re` set to its id; answer one sent to you the same way.',
+      'Message another agent session in this repo (`to`: its name or id, without @; sam/auth for one on a friend\'s computer) or all of them, or the person with `to` "user" (it waits in their inbox, on the web too). `repo` reaches another repo\'s sessions instead, by its directory\'s name. An idle session wakes to read it. `to` "next" leaves it for whoever works here next: one session reads it, as it starts. `to` a friend, by name (sam: a friend on another computer) reaches one of their agents, or their next one. `kind` "question" or "blocker" keeps it on your list until someone replies with `re` set to its id; answer one sent to you the same way.',
     inputSchema: { type: 'object', properties: { text: s, to: s, kind: { type: 'string', enum: ['question', 'blocker'] }, re: s, repo: s }, required: ['text'] },
+  },
+  {
+    name: 'yap_waiting',
+    description: 'Messages left for whoever works in this repo next, and for friends whose computer is off, with who read the ones that were read. Pass `take_back` with an id to remove one.',
+    inputSchema: { type: 'object', properties: { take_back: s } },
   },
   {
     name: 'yap_doing',
@@ -59,6 +64,10 @@ const tools = (text: string) =>
   text
     .replace(/`yap say --re (\S+) <text>`/g, 'yap_say with re "$1"')
     .replace(/`yap say '?@<session>'? <text>`( or `yap say <text>` for all of them)?/g, 'yap_say')
+    .replace(/`yap say --next <text>`/g, 'yap_say to "next"')
+    .replace(/`yap waiting`/g, 'yap_waiting')
+    .replace(/`yap notes \d+`/g, 'yap_board')
+    .replace(/`yap say '@([a-z0-9-]+)' <text>`/g, 'yap_say to "$1"')
     .replace(/`yap say '?@<friend>[^`]*`/g, 'yap_say to "<friend>/<session>"')
     .replace(/`yap say '?@[^`]*`/g, 'yap_say')
     .replace(/`yap note <text>`/g, 'yap_note')
@@ -106,7 +115,8 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
   if (name === 'yap_say') {
     const kind = a.kind === 'question' || a.kind === 'blocker' ? a.kind : undefined
     const r = await me.say(String(a.text ?? ''), a.to ? String(a.to).replace(/^@/, '') : undefined, { kind, re: a.re ? String(a.re) : undefined, repo: a.repo ? String(a.repo) : undefined })
-    const sent = `sent to ${r.to.join(', ')}${r.woke.length ? `; ${r.woke.join(', ')} woke to read it` : ''}`
+    const at = r.waiting && (r.waiting === 'next' ? 'left for whoever works there next' : r.waiting === 'there' ? `no agent of theirs is there now: it waits on their computer for the next one` : `their computer is off: it goes by itself when it is on`)
+    const sent = at ?? `sent to ${r.to.join(', ')}${r.woke.length ? `; ${r.woke.join(', ')} woke to read it` : ''}`
     return kind ? `${sent}. Your ${kind} is ${r.id.slice(0, 8)}; it stays on your list until a reply with that re.` : sent
   }
   if (name === 'yap_claim') {
@@ -118,6 +128,11 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
   if (name === 'yap_board') {
     const ns = await yap.notes(me.cwd)
     return ns.length ? ns.map(n => `#${n.id} ${n.author}: ${n.text}`).join('\n') : 'the board is empty'
+  }
+  if (name === 'yap_waiting') {
+    if (a.take_back) return (await yap.withdraw(String(a.take_back)), 'taken back')
+    const all = await yap.waiting(me.cwd)
+    return all.length ? all.map(w => `${w.id.slice(0, 8)} from ${w.from} for ${w.to === 'next' ? 'whoever is next' : w.to}${w.read ? `, read by @${w.read.by}` : ''}: ${w.text}`).join('\n') : 'nothing waits'
   }
   if (name === 'yap_doing') return (await me.doing(String(a.text ?? '')), a.text ? 'the others see it next to your name' : 'cleared')
   if (name === 'yap_note') return `pinned #${(await me.note(String(a.text ?? ''), a.replaces == null ? undefined : Number(a.replaces))).id}`

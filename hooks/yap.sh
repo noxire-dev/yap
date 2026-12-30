@@ -10,10 +10,38 @@ id=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9_-')
 c="$h/sessions/$id.cursor"
 # With yap down any program can take its port. yap leaves a question here as it starts, with the answer only it can give:
 # who answers something else gets neither the token nor what the session does.
-if [ -f "$h/hook" ]; then
+is_yap() {
+  [ -f "$h/hook" ] || return 0
   read -r ask want <"$h/hook"
-  [ "$(curl -sf -m 2 "http://127.0.0.1:${YAP_PORT:-4170}/api/proof/$ask" 2>/dev/null)" = "{\"proof\":\"$want\"}" ] || exit 0
+  [ "$(curl -sf -m 2 "http://127.0.0.1:${YAP_PORT:-4170}/api/proof/$ask" 2>/dev/null)" = "{\"proof\":\"$want\"}" ]
+}
+# The session is idle now, and this waits in the background for a message to it. Exit 2 wakes it, and what is printed is
+# yap's one line: the message comes with the turn that starts, through `prompt`. A harness that hosts the session
+# (YAP_SESSION) wakes it itself, and a one-off run (sdk-*, and yap looks at the process too) would wait for this to end.
+if [ "$1" = wait ]; then
+  case $CLAUDE_CODE_ENTRYPOINT in sdk-*) exit 0 ;; esac
+  [ -z "$YAP_SESSION" ] && [ -n "$CLAUDE_PID" ] || exit 0
+  # The hook that runs beside this one may still carry the turn on.
+  sleep 1
+  tries=0
+  while [ $tries -lt 10 ]; do
+    out=
+    is_yap && out=$(printf '%s' "$in" | curl -s -m 290 -w '\n%{http_code}' -H content-type:application/json \
+      -H "x-yap-token: $(cat "$h/token" 2>/dev/null)" --data-binary @- \
+      "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/wait?pid=$CLAUDE_PID" 2>/dev/null)
+    case ${out##*
+} in
+      200) printf '%s\n' "${out%
+*}" >&2; exit 2 ;;
+      204) tries=0 ;;
+      # yap starts again: a moment, and it is back.
+      '' | 000) tries=$((tries + 1)); sleep 3 ;;
+      *) exit 0 ;;
+    esac
+  done
+  exit 0
 fi
+is_yap || exit 0
 ack=0
 [ -n "$id" ] && [ -f "$c" ] && ack=$(cat "$c")
 out=$(printf '%s' "$in" | curl -sf -m 2 -w '\n%header{x-yap-seq}' -H content-type:application/json \

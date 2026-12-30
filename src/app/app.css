@@ -98,6 +98,7 @@ input::placeholder{color:var(--text-2)}input:focus{outline:2px solid var(--brigh
 .said{list-style:none;padding:0;display:grid;grid-template-columns:minmax(0,1fr);gap:20px}
 .meta{display:flex;gap:12px;font-size:14px;line-height:20px;color:var(--text-2)}.meta b{font-weight:650;color:var(--bright)}.when{margin-left:auto;flex:none;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .said p,.words{margin-top:2px;font-size:16px;line-height:23px;color:var(--text);overflow-wrap:anywhere;white-space:pre-line}.words{white-space:normal}
+.under{display:flex;gap:16px}
 .clip{display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
 .more{margin-top:4px;font-size:14px;font-weight:600;color:var(--text-2);text-decoration:underline;text-underline-offset:3px}.more:hover{color:var(--bright)}
 

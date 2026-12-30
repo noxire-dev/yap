@@ -143,7 +143,7 @@ function back() {
 
 const relay = url => s.data?.relays.find(r => r.relay === url)
 /** Where Back leads. */
-const UP = { said: 'home', settings: 'home', relay: 'settings', connect: 'settings', code: 'settings', projects: 'settings', project: 'projects', friend: 'home', meet: 'home' }
+const UP = { said: 'home', waiting: 'home', settings: 'home', relay: 'settings', connect: 'settings', code: 'settings', projects: 'settings', project: 'projects', friend: 'home', meet: 'home' }
 
 function go(at, more = {}) {
   // A word is about where it was said: it doesn't follow the person elsewhere.
@@ -238,10 +238,36 @@ function quiet() {
     h('h1', { tabindex: -1 }, now() - s.sent < 6000 ? 'Answer sent.' : 'Nobody needs you.'),
     h('p', null, at.length ? `${many(at.length, 'agent is', 'agents are')} working in ${listed(where)}.` : agents.length ? 'No agent is working right now.' : 'Open Claude Code, Codex or Cursor as you always do. yap hears them by itself.'),
     h('section', { class: 'people', key: 'people' }, friendRows(),
-      h('button', { type: 'button', class: 'row plus', onclick: () => meet(), key: 'meet' }, glyph('add'), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, s.data.friends.length ? 'Connect another friend' : 'Connect a friend'), !s.data.friends.length && h('div', { class: 'hint cut' }, 'Your agents and theirs, on one project')))),
+      h('button', { type: 'button', class: 'row plus', onclick: () => meet(), key: 'meet' }, glyph('add'), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, s.data.friends.length ? 'Connect another friend' : 'Connect a friend'), !s.data.friends.length && h('div', { class: 'hint cut' }, 'Your agents and theirs, on one project'))),
+      unread().length > 0 && row(`${many(unread().length, 'message')} ${unread().length === 1 ? 'waits' : 'wait'}`, `For ${listed([...new Set([...unread()].sort((a, b) => (a.to === 'next') - (b.to === 'next')).map(whom))])}`, () => go('waiting'), { key: 'waiting' })),
     s.said?.length > 0 && h('section', { class: 'latest', key: 'latest' },
       h('div', { class: 'split' }, h('h2', null, 'What they said'), h('button', { type: 'button', class: 'more', onclick: () => go('said') }, 'See all')),
       h('ol', { class: 'said' }, s.said.slice(0, 3).map(m => h('li', { key: `${m.at} ${m.from} ${m.to}` }, talk(m), h('p', { class: 'clip' }, bare(m.text.trim().split('\n')[0])))))))
+}
+
+// ---- What waits for somebody who is not there
+
+const unread = () => (s.data.waiting ?? []).filter(w => !w.read)
+const place = w => s.data.projects.find(p => p.path.replace(/\\/g, '/').toLowerCase() === w.repo.toLowerCase())?.name ?? w.repo.split('/').at(-1)
+const whom = w => (w.to === 'next' ? `the next agent in ${place(w)}` : w.to)
+function waitingPage() {
+  const all = s.data.waiting ?? []
+  const read = all.filter(w => w.read).sort((a, b) => b.read.at - a.read.at)
+  const who = w => w.from.replace(/^session @/, '').replace(/^an unverified local process$/, 'A program').replace(/^the user.*/, 'You')
+  const item = w => {
+    const long = w.text.length > 180 || w.text.split('\n').length > 4
+    const whole = s.whole.has(w.id)
+    return h('li', { key: w.id },
+      h('div', { class: 'meta' }, h('div', { class: 'cut' }, h('b', null, who(w)), ` to ${whom(w)}`), h('div', { class: 'when' }, w.read ? `read by ${w.read.by}, ${ago(w.read.at)}` : ago(w.at))),
+      whole ? h('div', { class: 'words' }, prose(w.text)) : h('p', { class: long ? 'clip' : '' }, w.text.split(/\s*\n\s*/).map(bare).join('\n')),
+      h('div', { class: 'under' },
+        long && h('button', { type: 'button', class: 'more', 'aria-expanded': String(whole), onclick: () => (whole ? s.whole.delete(w.id) : s.whole.add(w.id), draw()) }, whole ? 'Show less' : 'Show all'),
+        !w.read && h('button', { type: 'button', class: 'more', 'aria-disabled': s.busy.has(w.id) && 'true', 'aria-label': `Take back the message from ${who(w)}`, onclick: () => act(w.id, async () => (await call('DELETE', `waiting/${w.id}`), await refresh(), say('Taken back.'))) }, 'Take back')))
+  }
+  return page('Waiting to be read',
+    h('p', { class: 'hint', key: 'what' }, 'One agent reads each of these, as soon as it starts. What is for a friend goes to them when their computer is on.'),
+    unread().length ? h('ol', { class: 'said', key: 'said' }, unread().map(item)) : h('p', { class: 'none', key: 'none' }, 'Nothing waits.'),
+    read.length > 0 && part('Read this week', h('ol', { class: 'said' }, read.slice(0, 20).map(item))))
 }
 
 // ---- Friends
@@ -348,13 +374,17 @@ function friendPage() {
   const hint = p => (p.mine && p.theirs ? 'You both share it' : p.mine ? `Waiting for ${f.name} to share it` : p.theirs ? `${f.name} shares it with you` : 'Not shared')
   const waiting = [...s.busy].some(b => b.startsWith('share'))
   return page(f.name,
-    h('div', { class: 'state', key: 'state' }, h('i', { class: `dot ${f.on ? 'on' : f.ended ? '' : 'rest'}` }), h('div', { class: 'cut' }, h('div', { class: 'label' }, f.ended ? 'Ended the connection' : f.on ? 'Here now' : 'Not here right now'), h('div', { class: 'hint' }, f.ended ? 'Ask for a new invite to connect again.' : f.on ? 'Tell an agent to ask theirs something.' : 'Their computer or yap is off. It connects by itself.'))),
+    h('div', { class: 'state', key: 'state' }, h('i', { class: `dot ${f.on ? 'on' : f.ended ? '' : 'rest'}` }), h('div', { class: 'cut' }, h('div', { class: 'label' }, f.ended ? 'Ended the connection' : f.on ? 'Here now' : 'Not here right now'), h('div', { class: 'hint' }, f.ended ? 'Ask for a new invite to connect again.' : f.on ? 'Tell an agent to ask theirs something.' : f.waiting ? `${many(f.waiting, 'message')} for them ${f.waiting === 1 ? 'waits' : 'wait'} here and ${f.waiting === 1 ? 'goes' : 'go'} by ${f.waiting === 1 ? 'itself' : 'themselves'}.` : 'What your agents write waits here and goes by itself.'))),
     f.sessions.length > 0 && part('Their agents', f.sessions.map((x, n) => h('div', { class: 'item', key: `s${n}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut mono' }, `@${f.slug}/${x.name}`), h('div', { class: 'hint cut' }, x.doing || `${x.busy ? 'Working' : 'Open'} in ${x.project}`))))),
-    waiting && strip('Answer on your screen.', 'yap asks there before it shares a project.'),
+    waiting && strip('Answer on your screen.', 'yap asks there before it changes what they can do.'),
     !f.ended && part('Projects',
       known.map(p => h('div', { class: 'item', key: p.key }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint' }, 'You have no copy of it in yap.')), button('Add yours', () => go('projects')))),
       rows.map(p => h('div', { class: 'item', key: `p${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint cut' }, hint(p))),
         h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(p.mine), 'aria-label': `Share ${p.name}`, disabled: waiting, onclick: () => act(`share${p.id}`, () => call('POST', `friends/${encodeURIComponent(f.id)}/share`, { project: p.id, on: !p.mine }).then(refresh)) })))),
+    !f.ended && rows.some(p => p.mine) && part('Work together',
+      h('p', { class: 'hint', key: 'what' }, `When ${f.name}’s agents ask yours for something, yours do it without asking you first. Pushing, merging and deleting still wait for you.`),
+      rows.filter(p => p.mine).map(p => h('div', { class: 'item', key: `t${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint cut' }, p.together ? 'Yours do what theirs ask' : 'Yours ask you first')),
+        h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!p.together), 'aria-label': `Work together on ${p.name}`, disabled: waiting, onclick: () => act(`share-together${p.id}`, () => call('POST', `friends/${encodeURIComponent(f.id)}/together`, { project: p.id, on: !p.together }).then(refresh)) })))),
     h('div', { class: 'acts', key: 'leave' }, twice('unfriend', f.ended ? 'Remove' : 'Disconnect', 'Yes, disconnect', () => act('unfriend', async () => {
       await call('DELETE', `friends/${encodeURIComponent(f.id)}`)
       go('home')
@@ -394,7 +424,7 @@ function ask({ id, text, agent }, all) {
 
 // ---- What they said
 
-const named = n => (/^[0-9a-f]{8}$/.test(n) ? `session ${n}` : n)
+const named = n => n === 'next' ? 'the next agent' : (/^[0-9a-f]{8}$/.test(n) ? `session ${n}` : n)
 const DOES = { say: 'to', question: 'asked', blocker: 'is stuck, to', start: 'started', end: 'reported to' }
 const talk = m => h('div', { class: 'meta' }, h('span', { class: 'cut' }, h('b', null, named(m.from)), ` ${DOES[m.kind] ?? 'to'} `, h('b', null, m.to.length > 2 ? `${m.to.length} agents` : m.to.map(named).join(' and '))), h('span', { class: 'when' }, `${m.project}, ${age(m.at)}`))
 function said() {
@@ -634,6 +664,7 @@ function settingsPage() {
       opt('Start when I log in', windows ? 'So your apps can reach it.' : 'On Windows for now.', toggle('login', login, 'Start when I log in', !windows)),
       opt('Tell me', icon ?? 'With a notification from the icon by the clock.', choice('Tell me', [['asks', 'Questions'], ['all', 'Everything'], ['off', 'Nothing']], settings.notify, notify, !tray), 'wrap'),
       opt('Stay awake', icon ?? 'While an agent works.', toggle('awake', settings.awake, 'Stay awake', !tray)),
+      opt('Wake idle agents', 'So one reads a message without you.', toggle('wake', settings.wake, 'Wake idle agents')),
       opt('Background agents', 'The most at once.', h('div', { class: 'step' },
         button('', () => set('spawns', settings.spawns - 1), { icon: 'less', label: 'One less', off: settings.spawns <= 1, name: 'setspawns' }), h('output', null, String(settings.spawns)), button('', () => set('spawns', settings.spawns + 1), { icon: 'add', label: 'One more', off: settings.spawns >= 50, name: 'setspawns' }))),
       opt(`yap ${version}`, `On ${name}.${working ? ` Quitting stops ${many(working, 'agent')}.` : ''}`, twice('quit', 'Quit', 'Quit it?', () => act('quit', async () => {
@@ -644,7 +675,7 @@ function settingsPage() {
 
 // ---- The whole window
 
-const PAGES = { home, said, settings: settingsPage, relay: relayPage, connect: connectPage, code: codePage, projects: projectsPage, project: projectPage, friend: friendPage, meet: meetPage }
+const PAGES = { home, said, settings: settingsPage, relay: relayPage, connect: connectPage, code: codePage, projects: projectsPage, project: projectPage, friend: friendPage, meet: meetPage, waiting: waitingPage }
 const whole = (key, title, ...text) => h('div', { class: 'quiet', key, role: 'status' }, h('h1', { tabindex: -1 }, title), h('p', null, text))
 
 function view() {

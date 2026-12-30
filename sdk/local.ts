@@ -16,6 +16,8 @@ export interface Said {
   re?: string
   /** Another repo's sessions instead, by the name of its main checkout's directory. */
   repo?: string
+  /** For whoever works in the repo next: it waits for a session that starts later, and one reads it. To a friend (`sam`), their next. */
+  next?: boolean
   /** The user's own `say` only: the local app they typed it in, so it reads `the user, through <via> (unverified)`. */
   via?: string
 }
@@ -43,8 +45,8 @@ export interface Message {
   kind: 'say' | 'question' | 'blocker' | 'note' | 'spawn' | 'conflict' | 'goal'
   /** The id of the message this answers. */
   re?: string
-  /** `session`, `user` (a device paired through the relay), `local` (unverified: anything on the machine) or `yap` (the daemon itself). Missing from a daemon before it. */
-  origin?: 'session' | 'user' | 'local' | 'yap' | 'friend'
+  /** `session`, `user` (a device paired through the relay), `local` (unverified: anything on the machine) or `yap` (the daemon itself), `friend` (another person's session), `board` (a comment on the task the session is on). Missing from a daemon before it. */
+  origin?: 'session' | 'user' | 'local' | 'yap' | 'friend' | 'board'
   /** As the model reads it: `session @auth`, `the user`. */
   from: string
   /** The sending session's id, `''` for the user. */
@@ -55,6 +57,8 @@ export interface Message {
   ok?: boolean
   /** spawn: a person stopped it. */
   stopped?: true
+  /** It was left for whoever came next, or for a session that ended before it read it. */
+  left?: true
 }
 
 /** What `watch` hears. `repo` is the repo's main checkout, normalized (forward slashes, lowercase on Windows). */
@@ -68,6 +72,28 @@ export type YapEvent =
   | { type: 'activity'; repo: string; spawn: string; line: string }
   /** A session said what it is working on; `text` `''` cleared it. */
   | { type: 'doing'; repo: string; session: string; name: string; text: string }
+  /** A message was left for whoever works there next. */
+  | { type: 'waiting'; repo: string; id: string; from: string; text: string }
+
+/** `waiting`: `next`: there was nobody there, and the next session to start reads it. `there`: the same on the friend's computer. `here`: it goes when that computer is on. */
+export interface Sent {
+  id: string
+  to: string[]
+  woke: string[]
+  waiting?: 'next' | 'here' | 'there'
+}
+
+/** A message that waits, or did. `to`: `next`, or the friend whose computer it waits for. `read`: who took it up. */
+export interface Waiting {
+  id: string
+  repo: string
+  kind: Message['kind']
+  from: string
+  text: string
+  at: number
+  to: string
+  read?: { by: string; at: number }
+}
 
 /** In the user's inbox: a session's `say` to `user`, or the end of a background session the user started. */
 export type ForUser = Message & { repo: string }
@@ -236,12 +262,22 @@ export class YapLocal {
 
   /** The user's message to one session (`to`: a name or id prefix) or all of them in the repo. */
   say(cwd: string, text: string, to?: string, o: Said = {}) {
-    return this.call<{ id: string; to: string[]; woke: string[] }>('say', { cwd, text, to, ...o })
+    return this.call<Sent>('say', { cwd, text, to, ...o })
   }
 
   /** What sessions in the repo said to the user (`say` to `user`), and how background sessions the user started ended, oldest first, after `since` (a `seq`). */
   inbox(cwd: string, since = 0) {
     return this.call<ForUser[]>('inbox', { cwd, since })
+  }
+
+  /** What waits for whoever works in the repo next, and for friends whose computer is off; what was read this week comes last. */
+  waiting(cwd: string) {
+    return this.call<Waiting[]>('waiting', { cwd })
+  }
+
+  /** Takes one of those back, by its id. */
+  withdraw(id: string) {
+    return this.call<{}>('withdraw', { id })
   }
 
   /** The user's note on the repo's board; `replaces` takes the note it supersedes down. */
@@ -360,7 +396,7 @@ export class YapSession {
 
   /** Message one peer (`to`: a name or id prefix) or every session in the repo, as this session. */
   say(text: string, to?: string, o: Said = {}) {
-    return this.yap.call<{ id: string; to: string[]; woke: string[] }>('say', { session: this.id, cwd: this.cwd, text, to, ...o })
+    return this.yap.call<Sent>('say', { session: this.id, cwd: this.cwd, text, to, ...o })
   }
 
   /** Say what this session is working on, one line peers and the user see; `''` clears it. */

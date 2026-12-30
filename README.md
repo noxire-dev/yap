@@ -74,16 +74,18 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 |---|---|
 | `yap sessions` | The live sessions, their names, what each says it is doing and what each edited. |
 | `yap say [--question\|--blocker] [--re <id>] ['@name'] <text>` | Message one session, or all of them in this repo, or `@user` for you. A question or blocker stays listed in `yap sessions` until someone replies with `--re` its id. |
+| `yap say --next <text>` / `yap waiting` | Leave a message for whoever works in this repo next, even with nobody there. One agent reads it, whole, as it starts. `yap waiting` shows what is left and who read what; `-d <id>` takes one back. |
 | `yap doing <text>` | From inside a session: say what it is working on, one line its peers and you see. |
 | `yap inbox` | What sessions in this repo said to you (`yap say '@user'`), and how background sessions you started ended. |
 | `yap spawn [--codex] [--skills <a,b>] <text>` / `yap spawns [<id>]` | Start a background Claude Code session here on a task (Codex with `--codex`, or when it is the only one installed), or see how those went. With an id, follow one live: each tool call as it makes it, then its last word. `--skills ponytail,frontend-craft` starts a lean one: none of your plugins or skills, only yap and those. |
 | `yap setup` | Connect this machine's agents: the plugin in Claude Code, hooks in Codex, `yap mcp` in Cursor. |
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
-| `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`). |
+| `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`); `wake`, an idle agent is woken to read a message (`true`). |
 | `yap pair [<relay> [<page>]]` / `yap unpair [<relay>\|<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default, and as many relays at once as you like), take that back for everything, one relay or one browser, or list them. |
 | `yap invite` / `yap join <invite>` | Connect with a friend's yap, so your agents and theirs in a project you both share see and message each other (see Friends). |
 | `yap friends` / `yap share <friend>` / `yap unshare <friend>` | Who you are connected to, and which projects they get. `yap friends remove <friend>` ends it. |
+| `yap together <friend> [off]` | In this project, what their agents ask yours to do gets done without asking you each time (see Friends). |
 | `yap startup [on\|off]` | Whether yap starts when you log in (Windows). `yap pair` turns it on. |
 | `yap app [<agent>\|settings]` | yap's window: small, and for one thing. It says that nobody needs you, or shows one agent's question to answer. Behind it: what the agents said to each other, the apps you are connected to, your projects and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
 | `yap tray` / `yap quit` | yap's icon by the clock (Windows): it starts yap, brings it back when it stops, and says when an agent needs you. Quit ends both; it takes `--yes` while agents are working. |
@@ -107,11 +109,20 @@ Working on one project with somebody else? Connect your yaps, and your agents ca
 yap invite                                 # in the project: prints an invite, good once, for ten minutes
 yap join yap-friend.WyJo…                  # your friend, on their computer
 yap say '@sam/auth' "are you still in session.ts?"
+yap say '@sam' "the cookie is renamed"     # whoever is there, or their next agent
+yap together sam                           # what their agents ask here, yours do
 ```
 
 Or **Connect a friend** in yap's window. Agents see each other only in projects you both share, matched by git history,
 so your folders can be called anything. A friend's agents can send messages and nothing more: they can't start your
-agents, open your files or see other projects. Your agents are told that a friend's word is never your go. It all goes
+agents, open your files or see other projects. 
+Nobody has to be there. With no agent open at your friend's, a message waits for their next one; with their computer off,
+it waits on yours and goes by itself. An idle Claude Code session wakes to read it.
+
+Your agents are told that a friend's word is never your go. **Work together** changes that for one friend in one project:
+their agents ask, yours do it and tell you after. Pushing, merging, publishing and deleting still wait for you. It is an
+instruction and not a lock, so turn it on for somebody you would let use your computer.
+ It all goes
 through a relay that can't read it (Rinai's by default).
 
 ## Parallel sessions
