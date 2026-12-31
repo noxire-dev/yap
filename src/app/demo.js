@@ -1,5 +1,5 @@
 // The window without a yap behind it: /app?demo=<scene>, for pictures and for trying a change. Scenes: ask, many, quiet,
-// long, first (nothing yet), idle, down (relays out of reach), late (a code about to run out), refuses (a relay that is
+// long, first (nothing yet), idle, wants (two that ask in their own terminals), down (relays out of reach), late (a code about to run out), refuses (a relay that is
 // none), friends (two of them), slow (the question on the screen is open), again (yap starts again), loading, stopped, out. The address picks
 // the place, as in #settings, #said, #connect, #relay/<address>, #projects, #project/1. In the box for a project's path,
 // "gone", "file" and "plain" in it are no folder, a file and a folder without history. Everybody here is made up.
@@ -14,6 +14,8 @@ const LONG = 'packages/enterprise-customer-portal/src/components/onboarding/step
 const SCENES = {
   quiet: working, down: working, late: working, refuses: working, slow: working, again: working,
   friends: working,
+  // Two that ended their turn on a question, in their own terminals.
+  wants: () => [{ ...agent('checkout', 'shop', 'idle'), wants: 'What should someone see when checkout is rejected?\n\n1. A message on the same page\n2. The cart, with the item marked\n\nReply 1 or 2.' }, { ...agent('type', 'website', 'idle', [], 9), wants: 'Both headings fit now. Should I push it?' }, agent('limits', 'relay')],
   idle: () => [agent('board', 'shop', 'idle')],
   first: () => [],
   ask: () => [agent('auth', 'shop', '', [AUTH]), ...working()],
@@ -21,7 +23,7 @@ const SCENES = {
   long: () => [agent('Outcome-first-rewrite-of-the-onboarding-and-every-email-it-sends in all eleven languages, with tests', 'enterprise-customer-portal-frontend-monorepo', '', [LONG])],
 }
 const FRIENDS = [
-  { id: 'f1', name: 'Mika', slug: 'mika', at: m(3000), on: true, ended: false, waiting: 0, projects: [{ key: 'k1', id: 1, name: 'shop', mine: true, theirs: true, together: true }, { key: 'k9', id: null, name: 'shop-mobile', mine: false, theirs: true }], sessions: [{ project: 'shop', name: 'cart', doing: 'moving the cart to the new cookie', busy: true }, { project: 'shop', name: 'checkout', doing: '', busy: false }] },
+  { id: 'f1', name: 'Mika', slug: 'mika', at: m(3000), on: true, ended: false, waiting: 0, projects: [{ key: 'k1', id: 1, name: 'shop', mine: true, theirs: true, together: true, open: false }, { key: 'k9', id: null, name: 'shop-mobile', mine: false, theirs: true }], sessions: [{ project: 'shop', name: 'cart', doing: 'moving the cart to the new cookie', busy: true }, { project: 'shop', name: 'checkout', doing: '', busy: false }] },
   { id: 'f2', name: 'Noor', slug: 'noor', at: m(9000), on: false, ended: false, waiting: 1, projects: [{ key: 'k3', id: 3, name: 'website', mine: true, theirs: false }], sessions: [] },
 ]
 const WAITING = [

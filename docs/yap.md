@@ -138,8 +138,8 @@ A message to an idle session should not wait for the user's next prompt. Claude 
 own: `hooks/yap.sh wait` runs beside the `Stop` hook with `asyncRewake`, holds `POST /api/hook/wait?pid=<claude's pid>`
 open, and when that answers 200 with the wake line it prints it and exits 2, which starts a turn; the message comes with
 that turn as with any. 204 is "ask again" and 410 "stop asking": the session or its process is gone, another hook waits
-for it, `yap config wake false`, or it is a run that ends by itself (`claude -p`), which would wait for its hook. Nothing
-is typed anywhere, so it works in any terminal, editor or app. For the rest, a **pane host** (Herdr today) is asked
+for it, or it is a run that ends by itself (`claude -p`), which would wait for its hook. With
+`yap config wake false` only the person's own words wake it. Nothing is typed anywhere, so it works in any terminal, editor or app. For the rest, a **pane host** (Herdr today) is asked
 to submit one plain line to the session, `yap: a message from session @auth`, as if typed; the session's `turn`
 answer then carries the message and instructions in `context`. Rules:
 

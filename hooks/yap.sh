@@ -5,8 +5,15 @@
 [ -n "$YAP_AGENT" ] && exit 0
 h="${YAP_HOME:-$HOME/.yap}"
 in=$(cat)
-id=${YAP_SESSION:-$(printf '%s' "$in" | grep -o '"session_id" *: *"[^"]*"' | head -n 1 | sed 's/.*"\([^"]*\)"$/\1/')}
-id=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9_-')
+# This runs before and after an agent's every command, and on Windows each program started costs 20 to 40 ms: the shell
+# does what it can itself.
+id=$YAP_SESSION
+if [ -z "$id" ]; then
+  case $in in *'"session_id"'*) id=${in#*'"session_id"'} id=${id#*'"'} id=${id%%'"'*} ;; esac
+fi
+case $id in *[!A-Za-z0-9_-]*) id=$(printf '%s' "$id" | tr -cd 'A-Za-z0-9_-') ;; esac
+token=
+[ -f "$h/token" ] && read -r token <"$h/token"
 c="$h/sessions/$id.cursor"
 # With yap down any program can take its port. yap leaves a question here as it starts, with the answer only it can give:
 # who answers something else gets neither the token nor what the session does.
@@ -47,10 +54,13 @@ is_yap || exit 0
 once=
 [ "$CLAUDE_CODE_ENTRYPOINT" = sdk-cli ] && once='&once=1'
 ack=0
-[ -n "$id" ] && [ -f "$c" ] && ack=$(cat "$c")
-out=$(printf '%s' "$in" | curl -sf -m 2 -w '\n%header{x-yap-seq}' -H content-type:application/json \
-  -H "x-yap-token: $(cat "$h/token" 2>/dev/null)" --data-binary @- \
-  "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/$1?ack=$ack$once${YAP_SESSION:+&session=$YAP_SESSION}${HC_TERMINAL_ID:+&terminal=$HC_TERMINAL_ID}" 2>/dev/null) || exit 0
+[ -n "$id" ] && [ -f "$c" ] && read -r ack <"$c"
+out=$(curl -sf -m 2 -w '\n%header{x-yap-seq}' -H content-type:application/json \
+  -H "x-yap-token: $token" --data-binary @- \
+  "http://127.0.0.1:${YAP_PORT:-4170}/api/hook/$1?ack=$ack$once${YAP_SESSION:+&session=$YAP_SESSION}${HC_TERMINAL_ID:+&terminal=$HC_TERMINAL_ID}" 2>/dev/null <<EOF
+$in
+EOF
+) || exit 0
 seq=${out##*
 }
 printf '%s' "${out%

@@ -85,7 +85,10 @@ async function refresh() {
   reading = true
   try {
     const began = s.data?.startedAt
+    const were = s.data?.friends ?? []
     s.data = await call('GET', 'app')
+    const left = !s.busy.has('unfriend') && were.find(f => !f.ended && !s.data.friends.some(x => x.id === f.id && !x.ended))
+    if (left) say(`${left.name} ended the connection.`)
     back()
     const o = s.offer
     // A code lives in yap's memory only.
@@ -217,26 +220,30 @@ const part = (title, ...kids) => h('section', { key: title }, h('h2', null, titl
 // ---- Home: nobody needs you, or one question
 
 /** What waits for the person, the longest wait first. */
+/** What agents asked in their own terminals, where their turn ended. */
+const wanting = () => (s.data?.agents ?? []).filter(a => a.wants).sort((a, b) => a.at - b.at).map(a => ({ id: `here ${a.id}`, text: a.wants, agent: a, here: true }))
 const questions = () => (s.data?.agents ?? []).filter(a => a.asks.length).sort((a, b) => a.at - b.at).flatMap(a => a.asks.map(q => ({ ...q, agent: a })))
 
 function home() {
   const all = questions()
-  const top = (s.q && all.find(q => q.id === s.q)) || all[0]
+  const top = (s.q && [...all, ...wanting()].find(q => q.id === s.q)) || all[0]
   s.q = top?.id ?? null
   const down = s.data.relays.filter(r => !r.connected)
   const head = h('header', { class: 'top', key: 'top' }, mark(),
     down.length > 0 && h('button', { type: 'button', class: 'down', onclick: () => (down.length === 1 ? go('relay', { relay: down[0].relay }) : go('settings')) }, `Can't reach ${down.length === 1 ? down[0].name : `${down.length} apps`}`),
     h('button', { type: 'button', class: 'gear', onclick: () => go('settings'), 'aria-label': 'Settings', title: 'Settings' }, glyph('settings')))
-  return [head, top ? ask(top, all) : quiet()]
+  return [head, top ? ask(top, top.here ? [top] : all) : quiet()]
 }
 
 function quiet() {
   const { agents } = s.data
   const at = agents.filter(a => a.state === 'working')
   const where = [...new Set(at.map(a => a.project))]
+  const wants = wanting()
   return h('div', { class: 'quiet', key: 'quiet' },
-    h('h1', { tabindex: -1 }, now() - s.sent < 6000 ? 'Answer sent.' : 'Nobody needs you.'),
+    h('h1', { tabindex: -1 }, now() - s.sent < 6000 ? 'Answer sent.' : wants.length ? `${many(wants.length, 'agent waits', 'agents wait')} for you.` : 'Nobody needs you.'),
     h('p', null, at.length ? `${many(at.length, 'agent is', 'agents are')} working in ${listed(where)}.` : agents.length ? 'No agent is working right now.' : 'Open Claude Code, Codex or Cursor as you always do. yap hears them by itself.'),
+    wants.length > 0 && h('section', { class: 'people', key: 'wants' }, wants.map(w => row(`${bare(w.agent.name)}, in ${w.agent.project}`, bare(w.text.split('\n')[0]), () => ((s.q = w.id), draw()), { key: w.id }))),
     h('section', { class: 'people', key: 'people' }, friendRows(),
       h('button', { type: 'button', class: 'row plus', onclick: () => meet(), key: 'meet' }, glyph('add'), h('div', { class: 'cut' }, h('div', { class: 'label cut' }, s.data.friends.length ? 'Connect another friend' : 'Connect a friend'), !s.data.friends.length && h('div', { class: 'hint cut' }, 'Your agents and theirs, on one project'))),
       unread().length > 0 && row(`${many(unread().length, 'message')} ${unread().length === 1 ? 'waits' : 'wait'}`, `For ${listed([...new Set([...unread()].sort((a, b) => (a.to === 'next') - (b.to === 'next')).map(whom))])}`, () => go('waiting'), { key: 'waiting' })),
@@ -346,13 +353,13 @@ function meetPage() {
     h('p', { class: 'hint', key: 'what' }, 'Agents in the shared project see each other and send messages. A friend sees what yours are doing there and which files they changed, but can’t start them, open a file or see your other projects. The relay in between can read none of it.'))
 }
 /** As in src/install.ts. */
-const INSTALLER = `  Windows:    irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
-  Mac, Linux: curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh`
+const INSTALLER = `   Windows, in PowerShell: irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
+   Mac or Linux, in a terminal: curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh`
 function invitePage(i) {
   const left = Math.max(0, i.until - now())
   if (!left) return page('Connect a friend', h('p', { key: 'over' }, 'That invite has run out.'), h('div', { class: 'acts', key: 'acts' }, button('Make a new one', () => ((s.invite = null), meet()), { cls: 'main' })))
   const copy = () => navigator.clipboard.writeText(i.text).then(() => ((i.copied = true), draw(), setTimeout(() => ((i.copied = false), draw()), 2000)), () => say('Select the invite and copy it.', true))
-  const steps = `1. Install yap, if you don't have it. In a terminal:\n${INSTALLER}\n2. yap join ${i.text}`
+  const steps = `1. If you don't have yap, install it.\n${INSTALLER}\n2. Join: yap join ${i.text}\n   Or in yap's window: Connect a friend, then I have an invite, and paste this message.`
   const copySteps = () => navigator.clipboard.writeText(steps).then(() => say('Copied, with how to install yap.'), () => say('Select the invite and copy it.', true))
   return page(`Share ${i.project}`,
     h('p', { key: 'how' }, 'Send this to your friend. In their yap they choose Connect a friend, then I have an invite. No yap there yet? Send it with the install steps.'),
@@ -383,12 +390,13 @@ function friendPage() {
     f.sessions.length > 0 && part('Their agents', f.sessions.map((x, n) => h('div', { class: 'item', key: `s${n}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut mono' }, `@${f.slug}/${x.name}`), h('div', { class: 'hint cut' }, x.doing || `${x.busy ? 'Working' : 'Open'} in ${x.project}`))))),
     waiting && strip('Answer on your screen.', 'yap asks there before it changes what they can do.'),
     !f.ended && part('Projects',
-      known.map(p => h('div', { class: 'item', key: p.key }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint' }, 'You have no copy of it in yap.')), button('Add yours', () => go('projects')))),
+      known.map(p => h('div', { class: 'item', key: p.key }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint' }, 'You have no copy of it in yap.')), button('Add yours', () => ((s.mine = { friend: f.id, key: p.key, name: p.name }), (s.adding = null), draw())))),
+      s.mine?.friend === f.id && known.some(p => p.key === s.mine.key) && h('div', { class: 'mine', key: 'mine' }, h('p', { class: 'hint' }, `Which folder is your ${s.mine.name}? Adding it shares it with ${f.name}.`), addBox()),
       rows.map(p => h('div', { class: 'item', key: `p${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint cut' }, hint(p))),
         h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(p.mine), 'aria-label': `Share ${p.name}`, disabled: waiting, onclick: () => act(`share${p.id}`, () => call('POST', `friends/${encodeURIComponent(f.id)}/share`, { project: p.id, on: !p.mine }).then(refresh)) })))),
     !f.ended && rows.some(p => p.mine) && part('Work together',
-      h('p', { class: 'hint', key: 'what' }, `When ${f.name}’s agents ask yours for something, yours do it without asking you first. Pushing, merging and deleting still wait for you.`),
-      rows.filter(p => p.mine).map(p => h('div', { class: 'item', key: `t${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint cut' }, p.together ? 'Yours do what theirs ask' : 'Yours ask you first')),
+      h('p', { class: 'hint', key: 'what' }, `When ${f.name}’s agents ask yours for something, yours do it without asking you first. Pushing, merging and deleting still wait for you. Your agents are told this, not held to it, so turn it on only for somebody you would let use this computer.`),
+      rows.filter(p => p.mine).map(p => h('div', { class: 'item', key: `t${p.id}` }, h('div', { class: 'cut' }, h('div', { class: 'label cut' }, p.name), h('div', { class: 'hint' }, `${p.together ? 'Yours do what theirs ask' : 'Yours ask you first'}. ${p.open ? `${f.name}’s do what yours ask` : `${f.name}’s ask ${f.name} first`}.`)),
         h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-checked': String(!!p.together), 'aria-label': `Work together on ${p.name}`, disabled: waiting, onclick: () => act(`share-together${p.id}`, () => call('POST', `friends/${encodeURIComponent(f.id)}/together`, { project: p.id, on: !p.together }).then(refresh)) })))),
     h('div', { class: 'acts', key: 'leave' }, twice('unfriend', f.ended ? 'Remove' : 'Disconnect', 'Yes, disconnect', () => act('unfriend', async () => {
       await call('DELETE', `friends/${encodeURIComponent(f.id)}`)
@@ -398,7 +406,7 @@ function friendPage() {
     }), { cls: 'risk' })))
 }
 
-function ask({ id, text, agent }, all) {
+function ask({ id, text, agent, here }, all) {
   const key = `answer ${id}`
   const busy = s.busy.has(key)
   const send = async () => {
@@ -407,16 +415,18 @@ function ask({ id, text, agent }, all) {
     if (busy) return
     if (!words) return field.focus()
     await act(key, async () => {
-      await call('POST', `agents/${agent.kind}/${encodeURIComponent(agent.id)}/say`, { text: words, re: id })
+      const got = await call('POST', `agents/${agent.kind}/${encodeURIComponent(agent.id)}/say`, { text: words, ...(here ? {} : { re: id }) })
       drafts.delete(key)
+      s.q = null
       s.sent = now()
+      if (got?.read === false) say(`${bare(agent.name)} reads it when you next type to it in its own window.`)
       setTimeout(draw, 6100)
       await refresh()
     })
   }
   const others = all.length - 1
   return h('div', { class: 'ask', key: id },
-    h('div', { class: 'who' }, h('div', { class: 'cut', title: bare(agent.name) }, bare(agent.name)), h('div', { class: 'cut' }, `asks you, in ${agent.project}`)),
+    h('div', { class: 'who' }, h('div', { class: 'cut', title: bare(agent.name) }, bare(agent.name)), h('div', { class: 'cut' }, `${here ? 'asked in its own window' : 'asks you'}, in ${agent.project}`)),
     h('div', { class: `q ${text.length > 420 ? 'tiny' : text.length > 150 ? 'small' : ''}`, tabindex: text.length > 150 ? 0 : null }, memo('q', text, () => h('div', null, prose(text)))),
     h('textarea', {
       rows: 2, readonly: busy, value: drafts.get(key) ?? '', placeholder: 'Your answer', 'aria-label': 'Your answer',
@@ -424,6 +434,7 @@ function ask({ id, text, agent }, all) {
       onkeydown: e => e.key === 'Enter' && !e.shiftKey && !e.isComposing && (e.preventDefault(), send()),
     }),
     h('div', { class: 'acts' }, button(busy ? 'Sending' : 'Answer', send, { cls: 'main', name: key }),
+      here && button('Back', () => ((s.q = null), draw())),
       others > 0 && button(`Next, ${others} more`, () => ((s.q = all[(all.findIndex(q => q.id === id) + 1) % all.length].id), draw()))))
 }
 
@@ -577,6 +588,14 @@ async function addPath(path, init = false) {
     s.adding = null
     drafts.delete('path')
     await refresh()
+    const mine = s.mine
+    s.mine = null
+    if (mine && s.at === 'friend') {
+      const same = friend(mine.friend)?.projects.find(x => x.key === mine.key)?.id === p.id
+      if (!same) return say(`${p.name} is added, but it is not the ${mine.name} your friend shares: its git history starts elsewhere.`, true)
+      await call('POST', `friends/${encodeURIComponent(mine.friend)}/share`, { project: p.id, on: true })
+      return void (await refresh(), say(`${p.name} is shared.`))
+    }
     say(`${p.name} is added.`)
   } catch (e) {
     if (e.code === 'no_history' && !init) s.adding = { path, init: true }
@@ -669,9 +688,9 @@ function settingsPage() {
       opt('Start when I log in', windows ? 'So your apps can reach it.' : 'On Windows for now.', toggle('login', login, 'Start when I log in', !windows)),
       opt('Tell me', icon ?? 'With a notification from the icon by the clock.', choice('Tell me', [['asks', 'Questions'], ['all', 'Everything'], ['off', 'Nothing']], settings.notify, notify, !tray), 'wrap'),
       opt('Stay awake', icon ?? 'While an agent works.', toggle('awake', settings.awake, 'Stay awake', !tray)),
-      opt('Wake idle agents', 'So one reads a message without you.', toggle('wake', settings.wake, 'Wake idle agents')),
+      opt('Wake idle agents', 'So one reads another agent’s message without you. Your own always wake it.', toggle('wake', settings.wake, 'Wake idle agents')),
       opt('Background agents', 'The most at once.', h('div', { class: 'step' },
-        button('', () => set('spawns', settings.spawns - 1), { icon: 'less', label: 'One less', off: settings.spawns <= 1, name: 'setspawns' }), h('output', null, String(settings.spawns)), button('', () => set('spawns', settings.spawns + 1), { icon: 'add', label: 'One more', off: settings.spawns >= 50, name: 'setspawns' }))),
+        button('', () => set('spawns', settings.spawns - 1), { icon: 'less', label: 'One less', off: settings.spawns <= 0, name: 'setspawns' }), h('output', null, String(settings.spawns)), button('', () => set('spawns', settings.spawns + 1), { icon: 'add', label: 'One more', off: settings.spawns >= 50, name: 'setspawns' }))),
       opt(`yap ${version}`, `On ${name}.${working ? ` Quitting stops ${many(working, 'agent')}.` : ''}`, twice('quit', 'Quit', 'Quit it?', () => act('quit', async () => {
         await call('POST', 'app/quit')
         s.quit = true

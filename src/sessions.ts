@@ -287,6 +287,8 @@ interface Session {
   doing?: string
   /** Mid-turn, as its hooks tell it. A turn the user interrupts reports no end, so read it beside `at`. */
   busy?: boolean
+  /** What its last turn ended on when that asks the person something: it waits in its own terminal, and yap was told nothing. */
+  wants?: string
 }
 
 /** `at`: made, or last renewed by the holder's edit under `path`. */
@@ -351,6 +353,9 @@ export function gitRisk(command: string): 'moves' | 'sweeps' | null {
     const sub = w[i]
     const args = w.slice(i + 1)
     const has = (...f: string[]) => args.some(a => f.includes(a))
+    // A new branch from here, and a look at what would be added, change no file.
+    if ((sub === 'checkout' && args.length === 2 && args[0] === '-b') || (sub === 'switch' && args.length === 2 && ['-c', '--create'].includes(args[0]))) continue
+    if (sub === 'add' && has('-n', '--dry-run')) continue
     if (['checkout', 'switch', 'clean', 'pull', 'read-tree'].includes(sub)) return 'moves'
     if (['rebase', 'merge', 'cherry-pick', 'revert', 'am'].includes(sub) && !args.some(a => RESUME.has(a))) return 'moves'
     if (sub === 'stash' && !['list', 'show'].includes(args[0])) return 'moves'
@@ -381,6 +386,15 @@ export function gitWhere(command: string): string | undefined {
   return where
 }
 
+/** The end of a turn's last words when they ask the person for something, or undefined. Code and quotes ask nobody. */
+export function asking(said?: string): string | undefined {
+  const parts = String(said ?? '').replace(/^(```|~~~)[^]*?^\1.*$/gm, '').split(/\n\s*\n/).map(p => p.trim()).filter(p => p && !p.startsWith('>'))
+  // A question further up was answered in what follows, or it would have ended there: only the last words count.
+  const at = parts.findLastIndex(p => /[?？](?=[\s*_)"'”]|$)|\b(waiting (on|for) you|reply (with )?\S|let me know (which|if|whether|what)|tell me (which|if|whether|what)|your call)\b/i.test(p.replace(/`[^`\n]*`/g, '')))
+  if (at < 0 || at < parts.length - 3) return undefined
+  return parts.slice(at).join('\n\n').slice(0, 1200)
+}
+
 /** One YAP call (docs/yap.md): who, where, and the verb's one argument. */
 export interface Call {
   session?: string
@@ -393,6 +407,8 @@ export interface Call {
   prompt?: string
   /** idle: the agent is already carrying on because of an earlier idle answer. */
   continuing?: boolean
+  /** idle: what the turn ended with, as the person reads it. */
+  said?: string
   /** join: what the harness calls this session; it goes by it instead of a name from its first file. */
   name?: string
   /** join: the process speaking for the session, so it leaves when that process dies without saying so. */
@@ -428,6 +444,8 @@ export interface HookInput {
   tool_name?: string
   tool_input?: { file_path?: string; notebook_path?: string; command?: string }
   stop_hook_active?: boolean
+  /** Stop: what the agent's turn ended with. */
+  last_assistant_message?: string
   /** Set by the route for Codex's hooks, whose answers differ from Claude Code's in places. */
   codex?: boolean
   /** Set by the route from the hook's `HC_TERMINAL_ID`. */
@@ -619,22 +637,31 @@ export class Sessions {
     for (const s of this.all.values()) if (s.inbox.some(m => m.friend === id)) (s.inbox = s.inbox.filter(m => m.friend !== id)), this.save(s)
   }
 
+  /** A friend ended it: the person hears, and so do the agents who saw theirs. */
+  async parted(project: string, name: string) {
+    const { repo } = await this.root(project)
+    const text = `${name} ended the connection. Their agents and those here no longer see each other.`
+    this.tell(repo, { kind: 'say', origin: 'yap', from: 'yap', sender: '', text })
+    for (const o of this.all.values()) if (o.repo === repo && this.now() - o.at <= LIVE) this.post(o, { kind: 'say', origin: 'yap', from: 'yap', sender: '', text }, text), this.save(o)
+  }
+
   /** Wakes `o` if it sits idle, unless nobody has been at it for so long that it only talks to other agents. */
-  private async wake(o: Session, from: string) {
-    if ((o.woken ?? 0) >= WAKES) return false
-    const woke = await this.panes.wake(o, WAKE + from)
+  private async wake(o: Session, from: string, person = false) {
+    if (!person && (o.woken ?? 0) >= WAKES) return false
+    const woke = await this.panes.wake(o, WAKE + from, person)
     if (woke) (o.woken = (o.woken ?? 0) + 1), this.save(o)
     return woke
   }
 
   /** For a hook that waits while `session` is idle (src/idle.ts): the line to wake it with, when mail is there already. `over`: there is nothing to wait for. */
-  mail(session: string, pid?: number): { over: true } | { wake?: string } {
+  mail(session: string, pid?: number, wake = true): { over: true } | { wake?: string } {
     const s = this.all.get(session)
     // The process it speaks for: with that gone, so is the session, and what it had not read is for the next one.
     if (s && pid) s.pid = pid
     this.prune()
     if (!s || !this.all.has(session) || this.spawned.has(session)) return { over: true }
-    const m = working(s, this.now()) || (s.woken ?? 0) >= WAKES ? undefined : s.inbox.find(m => !m.tries && m.kind !== 'note' && m.kind !== 'conflict')
+    const person = (m: Message) => !m.sender && m.from.startsWith('the user')
+    const m = working(s, this.now()) ? undefined : s.inbox.find(m => !m.tries && m.kind !== 'note' && m.kind !== 'conflict' && (person(m) || (wake && (s.woken ?? 0) < WAKES)))
     if (!m) return {}
     s.woken = (s.woken ?? 0) + 1
     return { wake: WAKE + m.from }
@@ -1132,7 +1159,8 @@ export class Sessions {
     if (s && kind !== 'say') (s.unanswered ??= []).push({ id, to: them.map(o => o.id), kind, text })
     this.save(s, ...them)
     this.keepSaid(them[0].repo, { from: s ? this.tag(s) : m.user || via ? 'you' : 'a program', to: them.map(o => this.tag(o)), kind, text, id })
-    const woke = await Promise.all(them.map(o => this.wake(o, from)))
+    // What the person says is no agent's chatter: it wakes one whatever they set for that.
+    const woke = await Promise.all(them.map(o => this.wake(o, from, !s && !!(m.user || via))))
     return { id, to: them.map(o => `@${this.tag(o)}`), woke: them.filter((_, i) => woke[i]).map(o => `@${this.tag(o)}`) }
   }
 
@@ -1243,6 +1271,7 @@ export class Sessions {
     if (skills.length && m.agent === 'codex') throw new Error('skills are Claude Code plugins and skills: a Codex session loads none')
     if (!this.runner) throw new Error('this daemon cannot start agents')
     const running = [...this.spawned.values()].filter(sp => !sp.done).length
+    if (!this.cap()) throw Object.assign(new Error('background sessions are turned off here; the user turns them on with `yap config spawns <n>`'), { status: 429 })
     if (running >= this.cap())
       throw Object.assign(new Error(`${running} background sessions are running, the most yap starts at once; raise it with \`yap config spawns <n>\``), { status: 429 })
     const s = m.from ? await this.touch({ session: m.from, cwd: m.cwd }) : null
@@ -1382,7 +1411,7 @@ export class Sessions {
     const now = this.now()
     return [...this.all.values()]
       .filter(s => now - s.at <= LIVE)
-      .map(s => ({ id: s.id, name: s.name, top: s.top, repo: checkout(s.repo), started: s.started, at: s.at, terminal: s.terminal, doing: s.doing, busy: s.busy, files: [...s.files.keys()].map(f => relative(s.top, f).replace(/\\/g, '/')), conflicts: Object.entries(s.clash ?? {}).map(([id, files]) => ({ with: id, files })), undelivered: s.inbox.filter(m => (m.tries ?? 0) >= TRIES).map(({ id, from, text }) => ({ id, from, text })), unanswered: (s.unanswered ?? []).map(q => ({ ...q, to: q.to.map(id => (id === USER ? 'the user' : id.startsWith('@') ? id : this.all.get(id))).map(o => (typeof o === 'string' ? o : o ? `@${this.tag(o)}` : 'a session that left')) })) }))
+      .map(s => ({ id: s.id, name: s.name, top: s.top, repo: checkout(s.repo), started: s.started, at: s.at, terminal: s.terminal, doing: s.doing, busy: s.busy, wants: s.wants, files: [...s.files.keys()].map(f => relative(s.top, f).replace(/\\/g, '/')), conflicts: Object.entries(s.clash ?? {}).map(([id, files]) => ({ with: id, files })), undelivered: s.inbox.filter(m => (m.tries ?? 0) >= TRIES).map(({ id, from, text }) => ({ id, from, text })), unanswered: (s.unanswered ?? []).map(q => ({ ...q, to: q.to.map(id => (id === USER ? 'the user' : id.startsWith('@') ? id : this.all.get(id))).map(o => (typeof o === 'string' ? o : o ? `@${this.tag(o)}` : 'a session that left')) })) }))
   }
 
   /** The main checkout of the repo `cwd` sits in, as events and `list` name it. */
@@ -1424,6 +1453,7 @@ export class Sessions {
       command: input.tool_input?.command,
       path: input.tool_input?.file_path ?? input.tool_input?.notebook_path,
       continuing: input.stop_hook_active === true,
+      said: input.last_assistant_message,
       terminal: input.terminal,
       once: input.once,
       ack,
@@ -1470,8 +1500,8 @@ export class Sessions {
     const got: Message[] = []
     const a = await this.answer(verb, call, s, room => this.drain(s, got, call.ack, room))
     // Mail at the end of a turn is a reason to carry on, so the turn isn't over.
-    if (verb === 'idle') s.busy = !!a.context
-    else if (['turn', 'will-run', 'ran', 'will-edit', 'edited'].includes(verb)) s.busy = true
+    if (verb === 'idle') (s.busy = !!a.context), (s.wants = s.busy ? undefined : asking(call.said))
+    else if (['turn', 'will-run', 'ran', 'will-edit', 'edited'].includes(verb)) (s.busy = true), (s.wants = undefined)
     // Nothing to say is `{}`, never an empty field.
     const out = Object.fromEntries(Object.entries(a).filter(([, v]) => v)) as Answer
     return got.length ? { ...out, messages: got, seq: Math.max(...got.map(m => m.seq)) } : out

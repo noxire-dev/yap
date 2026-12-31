@@ -18,8 +18,14 @@ const real = (p: string) => {
 }
 export const installed = real(dir) === real(app)
 
-export const INSTALLER = `  Windows:    irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
-  Mac, Linux: curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh`
+export const INSTALLER = `   Windows, in PowerShell: irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
+   Mac or Linux, in a terminal: curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh`
+
+/** What a friend is sent: from nothing to connected. The same words as in src/app/app.js. */
+export const steps = (invite: string) => `1. If you don't have yap, install it.
+${INSTALLER}
+2. Join: yap join ${invite}
+   Or in yap's window: Connect a friend, then I have an invite, and paste this message.`
 
 const bunHome = process.env.BUN_INSTALL || join(homedir(), '.bun')
 const bun = () => which('bun') ?? process.execPath
@@ -102,6 +108,7 @@ export function uninstall(yes: boolean) {
   const gone = (p: string) => rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
   gone(join(home, 'bin'))
   if (installed) gone(app)
+  if (existsSync(join(bunHome, 'bin'))) out.push('Bun stays, in case something else runs on it.')
   out.push(`yap is off this computer.${installed ? '' : ` Your checkout ${dir} is untouched.`} Its notes, chats and friends are still in ${home}: delete that folder to forget them too.`)
   return out.join('\n')
 }

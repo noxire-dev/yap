@@ -308,7 +308,7 @@ export interface Panes {
    * Submit `text` as a prompt to the session if it sits idle where nobody is typing. `terminal`: its herdr-core
    * terminal, when the hooks reported one. False if it can't.
    */
-  wake(s: { id: string; terminal?: string; busy?: boolean; at?: number }, text: string): Promise<boolean>
+  wake(s: { id: string; terminal?: string; busy?: boolean; at?: number }, text: string, person?: boolean): Promise<boolean>
 }
 
 /** The person at the screen, asked somewhere a crew agent holding the API token can't answer for them. */

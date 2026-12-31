@@ -11,7 +11,7 @@ import { Crew, ROUNDS } from './crew'
 import { MAIL_MS, threadChips } from './kodrChips'
 import { childEnv } from './env'
 import type { AgentRunner, Card, Change, Goal, Project, Tracker, Workspace } from './ports'
-import { Sessions, gitRisk, gitWhere, norm, patchFiles } from './sessions'
+import { Sessions, asking, gitRisk, gitWhere, norm, patchFiles } from './sessions'
 import { resolve } from 'node:path'
 import { SqliteStore } from './store'
 import { LocalWorkspace } from './workspace'
@@ -1677,7 +1677,14 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
     await l
     assert.ok(i < 18)
   }
+  // The person's own words are no chatter: past the twenty, and with waking turned off.
+  await reg.say({ cwd: '/repo', to: '@aaaa', text: 'Euro.', via: 'the yap window' })
+  assert.match((reg.mail('aaaa1111', 1, false) as any).wake, /^yap: a message from the user/)
   await hook('prompt', 'thanks, go on')
+  await hook('stop')
+  await say()
+  assert.deepEqual(reg.mail('aaaa1111', 1, false), {}, 'waking is off')
+  await hook('stop') // reads it, and carries on
   await hook('stop')
   const l = idle.hold('aaaa1111')
   assert.equal((await say()).woke.length, 1)
@@ -1819,6 +1826,11 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
 // The git guard's reading of a command: the forms that slipped past it, and the ones it wrongly blocked.
 for (const c of ['git -C . checkout main', 'git -c x=1 switch main', 'git reset --keep HEAD~1', 'git cherry-pick abc', 'git.exe checkout x', 'ls && git stash', 'git restore src/a.ts'])
   assert.equal(gitRisk(c), 'moves', c)
+for (const c of ['git checkout -b spike', 'git switch -c spike', 'git add -A --dry-run']) assert.equal(gitRisk(c), null, c)
+for (const c of ['git checkout -b spike origin/main', 'git checkout -b spike && git checkout .', 'git switch main']) assert.equal(gitRisk(c), 'moves', c)
+// What a turn's last words ask the person for.
+for (const t of ['Done.\n\nShould I push it?', 'Two ways:\n\n1. Show a message\n2. Redirect\n\nReply 1 or 2.', 'Which one? \n\n- a\n- b', 'I am waiting on you: say which name.', '**Soll ich das pushen?**']) assert.ok(asking(t), t)
+for (const t of [undefined, '', 'Done. 12 tests pass.', 'See https://x.test/?a=1 for it.', '```\nconst a = b ? 1 : 2\n```\nDone.', 'Why did it fail? The path was wrong.\n\nFixed it.\n\nThe tests pass.\n\nNothing is left.', 'I renamed `ok?` too.']) assert.equal(asking(t), undefined, String(t))
 for (const c of ['git add -A && git commit -m x', 'git commit -am x', 'git add .']) assert.equal(gitRisk(c), 'sweeps', c)
 for (const c of ['git stash list', 'git merge-base a b', 'git rebase --abort', 'git restore --staged a.ts', 'git checkout-index -a', 'echo "git merge"', 'git add src/a.ts', 'git status'])
   assert.equal(gitRisk(c), null, c)

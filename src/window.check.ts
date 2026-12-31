@@ -10,6 +10,7 @@ import { Chats, short } from './chat'
 import { Sessions } from './sessions'
 import { which } from './start'
 import { SqliteStore } from './store'
+import { local } from './wire'
 
 const HOST = '127.0.0.1:4193'
 const HERE = `http://${HOST}`
@@ -188,6 +189,16 @@ const sign = (pass: string, at: number, method: string, path: string) => {
   const whole = (sessions as any).spawned.keys().next().value as string
   await sessions.yap('join', { session: whole, cwd })
   assert.deepEqual(states(), { 'c-bad': 'failed', 'c-run': 'working', 'terminal-1': 'working', [id]: 'working', 'c-cut': 'stopped', 'c-pr': 'done' }, 'each once, a stopped one is not a failed one, and yesterday is over')
+
+  // One whose turn ended on a question waits in its own window: seen here, announced nowhere, over once it works again.
+  const stop = (said: string) => sessions.hook('stop', { session_id: 'terminal-1', cwd, last_assistant_message: said })
+  const term = () => desk.agents().find(a => a.id === 'terminal-1')!
+  await stop('Added it.\n\nShould I push it?')
+  assert.deepEqual([term().state, term().wants, term().asks], ['idle', 'Should I push it?', []])
+  assert.ok(!('wants' in (await local(sessions)('sessions', { cwd }) as any[]).find(s => s.id === 'terminal-1')), 'not for the other agents')
+  assert.deepEqual(await desk.say('session', 'terminal-1', 'Yes'), { read: false }, 'nothing wakes it here, and the window says so')
+  await sessions.yap('turn', { session: 'terminal-1', cwd })
+  assert.equal(term().wants, undefined)
 
   now += 1000
   const q = await sessions.say({ from: whole, cwd, text: 'Blue or green?', to: '@user', kind: 'question' })

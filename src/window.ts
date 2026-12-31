@@ -24,6 +24,8 @@ export interface Agent {
   /** When it got into this state, so a list sorted by it holds still while an agent works. */
   at: number
   asks: { id: string; text: string }[]
+  /** What it asked in its own terminal, where its turn ended: not through yap, so nothing is announced. */
+  wants?: string
 }
 
 export interface Detail extends Agent {
@@ -180,7 +182,7 @@ export class Desk {
       out.push({
         id: s.id, kind: 'session', name: s.name || `Session ${s.id.slice(0, 8)}`, project: this.project(s.repo),
         state: open.length ? 'waiting' : working ? 'working' : 'idle',
-        doing: line(s.doing || (s.files.length ? `Changed ${s.files.at(-1)}` : '')), task: null,
+        doing: line(s.doing || (s.files.length ? `Changed ${s.files.at(-1)}` : '')), task: null, ...(!open.length && !working && s.wants ? { wants: s.wants } : {}),
         at: open.length ? since(open, now) : working ? s.started : s.at, asks: open,
       })
     }
@@ -243,7 +245,9 @@ export class Desk {
     }
     const s = this.sessions.list().find(s => s.id === id || (kind === 'spawn' && s.id.startsWith(id)))
     if (!s) throw Object.assign(new Error("It can't hear you yet. Try again in a moment."), { status: 409 })
-    await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: WINDOW })
+    const { woke } = await this.sessions.say({ cwd: s.top, text, to: s.id, re, via: WINDOW })
+    // An idle one that nothing wakes reads it when somebody next types to it: the window says so.
+    return { read: woke.length > 0 || (!!s.busy && this.now() - s.at < QUIET) }
   }
 
   /**

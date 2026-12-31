@@ -86,7 +86,7 @@ watch()
 setInterval(watch, 60_000)
 const idle = new Idle()
 const panes = new AnyPanes([idle, new HerdrCore(), new Herdr()])
-const sessions = new Sessions(ws, store, Date.now, { wake: async (s, text) => settings().wake && panes.wake(s, text) }, new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
+const sessions = new Sessions(ws, store, Date.now, { wake: async (s, text, person) => (person || settings().wake) && panes.wake(s, text) }, new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
 
 // The browsers `yap pair` let in, and the one line out to the relay they come through.
 /** Whole or not at all: it holds keys. */
@@ -271,8 +271,9 @@ server.reload({
         const input: any = await req.json().catch(() => ({}))
         const pid = Number(new URL(req.url).searchParams.get('pid'))
         const over = new Response(null, { status: 410 })
-        if (!settings().wake || !(await idle.stays(pid))) return over
-        const m = sessions.mail(String(input.session_id ?? ''), pid)
+        // With `wake` off it still listens: for the person, whose own words always wake it.
+        if (!(await idle.stays(pid))) return over
+        const m = sessions.mail(String(input.session_id ?? ''), pid, settings().wake)
         if ('over' in m) return over
         if (m.wake) idle.end(String(input.session_id))
         const got = m.wake ?? (await idle.hold(String(input.session_id), req.signal))
@@ -420,7 +421,7 @@ server.reload({
     '/api/say': { POST: api((_, b) => sessions.say({ from: b.from || undefined, cwd: String(b.cwd ?? ''), text: String(b.text ?? ''), to: b.to || undefined, kind: b.kind || undefined, re: b.re || undefined, repo: b.repo || undefined, via: b.via || undefined, next: b.next === true })) },
 
     // Opening is idempotent: the project for the repo that path sits in, new or not.
-    '/api/projects': { POST: api((_, b) => crew.openProject(String(b.path ?? ''), b.init === true)) },
+    '/api/projects': { POST: api((_, b) => crew.openProject(String(b.path ?? ''), b.init === true).then(async p => (await friends.learn(), p))) },
     // The computer's own folder box, on its screen: open as long as the person takes.
     '/api/projects/pick': {
       POST: (req, server) => {

@@ -21,7 +21,8 @@ export function local(sessions: Sessions) {
     if (verb === 'inbox') return sessions.inboxIn(cwd, Number(b.since) || 0)
     if (verb === 'claims') return sessions.claims(cwd)
     if (verb === 'hello') return { ...PROTOCOL, verbs: ALL }
-    if (verb === 'sessions') return sessions.peers(cwd)
+    // What one asked its person in its own window is between the two.
+    if (verb === 'sessions') return (await sessions.peers(cwd)).map(({ wants: _, ...s }) => s)
     if (verb === 'away') return sessions.awayIn(cwd)
     if (verb === 'waiting') return sessions.waitingIn(cwd)
     if (verb === 'withdraw') return sessions.withdraw(str('id') ?? '')

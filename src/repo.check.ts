@@ -44,6 +44,8 @@ for (const [, line] of read('hooks/hooks.json').matchAll(/\bbun ([^;>]*)/g)) ass
 // The plugin's hook script is LF: sh on Windows chokes on CRLF.
 assert.ok(!read('hooks/yap.sh').includes('\r'), 'hooks/yap.sh has CRLF line endings')
 
+assert.equal(JSON.parse(read('package.json')).version, JSON.parse(read('.claude-plugin/plugin.json')).version, 'one yap, one version: package.json and plugin.json differ')
+
 // The installers: LF for sh, ASCII for Windows PowerShell, and the same two lines wherever a person reads them.
 assert.ok(!read('install.sh').includes('\r'), 'install.sh has CRLF line endings')
 assert.match(read('install.ps1'), /^[\x00-\x7f]*$/, 'install.ps1 is not ASCII')

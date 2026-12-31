@@ -10,7 +10,7 @@ import { SETTINGS, type Settings, build, dir, home, port, setSettings, settings,
 import { STALE, ago } from './sessions'
 import { hookLauncher, kept, own, spawn, spawnSync, which } from './start'
 import { login } from './startup'
-import { INSTALLER, installed, uninstall, update } from './install'
+import { installed, steps, uninstall, update } from './install'
 import { build as buildTray, busy, chatting, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
 import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
@@ -550,11 +550,12 @@ try {
     console.log(goals.size ? `started the drafts of ${want === undefined ? `${goals.size} goal${goals.size === 1 ? '' : 's'}` : `goal ${want}`} on ${p.name}` : `nothing to start on ${p.name}: no drafts`)
   } else if (cmd === 'sessions') {
     if (!(await running())) throw new Error('the daemon is not running, so no session is being tracked')
-    const list = await api.get<{ id: string; name: string; top: string; at: number; doing?: string; files: string[]; undelivered?: { from: string; text: string }[]; unanswered?: { id: string; kind: string; to: string[]; text: string }[] }[]>('/api/sessions')
+    const list = await api.get<{ id: string; name: string; top: string; at: number; doing?: string; wants?: string; files: string[]; undelivered?: { from: string; text: string }[]; unanswered?: { id: string; kind: string; to: string[]; text: string }[] }[]>('/api/sessions')
     const show = (s: (typeof list)[number]) =>
       [
         `${s.id.slice(0, 8)}  ${ago(s.at).padStart(8)}  ${s.name ? `@${s.name}  ` : ''}${s.top}`,
         ...(s.doing ? [`          doing: ${s.doing}`] : []),
+        ...(s.wants ? [`          waits for you in its own window: ${s.wants.replace(/\s+/g, ' ').slice(0, 120)}`] : []),
         ...(s.files.length ? [`          edited ${s.files.length}: ${s.files.slice(-3).join(', ')}`] : []),
         ...(s.undelivered ?? []).map(m => `          undelivered, from ${m.from}: ${m.text.split('\n')[0].slice(0, 80)}`),
         ...(s.unanswered ?? []).map(q => `          unanswered ${q.kind} ${q.id.slice(0, 8)} to ${q.to.join(', ')}: ${q.text.split('\n')[0].slice(0, 80)}`),
@@ -659,7 +660,7 @@ try {
     try {
       if (p) {
         const { invite } = await api.send('POST', '/api/friends/invite', { project: p.id, me: name })
-        console.log(`Send this to your friend. It works once, for ten minutes, and lets their agents and yours talk in ${p.name}:\n\n  yap join ${invite}\n\nIn yap's window: Connect a friend, then I have an invite. Whoever uses it first is let in, so send it to them only.\n\nNo yap on their computer yet? This installs it:\n\n${INSTALLER}`)
+        console.log(`Send your friend everything between the lines. The invite works once, for ten minutes, and whoever uses it first is let in.\n\n----\n${steps(invite)}\n----\n\nThen your agents and theirs can talk in ${p.name}.`)
       } else {
         const r = await api.send('POST', '/api/friends/join', { invite: rest[0], me: name })
         console.log(r.here ? `connected with ${r.name}: agents in ${r.project} on both computers see each other now` : `connected with ${r.name}. You have no copy of ${r.project} in yap yet: clone it, run \`yap init\` in it, then \`yap share ${r.name}\``)
@@ -694,7 +695,7 @@ try {
     } else {
       const show = (f: FriendView) => [
         `@${f.slug}  ${f.name}: ${f.ended ? 'ended it' : f.on ? 'here' : 'not connected right now'}`,
-        ...f.projects.map(p => `          ${p.name}: ${p.mine && p.theirs ? (p.together ? 'shared, and you work together' : 'shared') : p.mine ? 'you share it, they do not yet' : p.id ? 'they share it, you do not yet' : 'they share it, and there is no copy of it in your yap'}`),
+        ...f.projects.map(p => `          ${p.name}: ${p.mine && p.theirs ? `shared${p.together ? `; your agents do what theirs ask` : ''}${p.open ? `; theirs do what yours ask` : ''}` : p.mine ? 'you share it, they do not yet' : p.id ? 'they share it, you do not yet' : 'they share it, and there is no copy of it in your yap'}`),
         ...(f.waiting ? [`          ${f.waiting} message${f.waiting > 1 ? 's' : ''} for them ${f.waiting > 1 ? 'wait' : 'waits'} here`] : []),
         ...f.sessions.map(s => `          @${f.slug}/${s.name}${s.busy ? ', working' : ''}${s.doing ? `: ${s.doing}` : ''}`),
       ].join('\n')

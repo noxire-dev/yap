@@ -455,7 +455,7 @@ export function sheet(t: Ticket, events: Event[], goal: Goal | undefined, w: num
 
 /** Plain printout of every project's rail, for `yap status`. */
 export function status(s: State, w: number, seen: number) {
-  if (!s.projects.length) return 'no projects yet. run `yap` in a repo to add one.'
+  if (!s.projects.length) return 'the crew has no projects yet: run `yap` in a repo to add one. The agents you have open are in `yap sessions`.'
   const now = Date.now()
   return s.projects
     .map(p => [`${bold(p.name)} ${dim(p.running ? '' : '(paused)')}`, ...rail(s, p, w, { sel: null, seen, tick: 0, now }).lines].join('\n'))

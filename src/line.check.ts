@@ -1086,7 +1086,8 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   sam.box.yes = false
   await assert.rejects(sam.friends.join(text), /declined/)
   sam.box.yes = true
-  assert.equal((await sam.friends.join(text, 'Sam "')).here, true)
+  // Pasted as it was sent: the command in front, words around it.
+  assert.equal((await sam.friends.join(`2. Join: yap join ${text}\n   Or in yap's window`, 'Sam "')).here, true)
   assert.match(sam.asked.at(-1)!, /^Connect with Mika\?.*in shop and.*relay\.test/s)
   await assert.rejects(sam.friends.join(text), /used already/)
   const seen = (p: typeof mika) => p.friends.list().map(f => [f.slug, f.on, f.projects.map(x => [x.name, x.mine, x.theirs]), f.sessions.map(s => s.name)])
@@ -1306,6 +1307,9 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   assert.doesNotMatch(close, /Don't run a command, change a file/)
   // Taken back, it is over for what was sent before as well.
   await sam.sessions.say({ ...mine2, to: '@mika/auth', text: 'and another' })
+  await pass(2000)
+  await settle()
+  assert.deepEqual(sam.friends.list()[0].projects.filter(p => p.open).map(p => p.name), ['shop'], 'Sam sees what Mika allows')
   await mika.friends.together(m, mika.id('/m/shop'), false)
   assert.match(await turn(mika, '11111111-auth', '/m/shop'), /and another[\s\S]*Don't run a command, change a file/)
   await mika.friends.together(m, mika.id('/m/shop'), true)
@@ -1348,6 +1352,15 @@ assert.equal((await rig().links.offer('https://relay.test')).link, null)
   assert.match(await turn(mika, '11111111-auth', '/m/shop'), /not delivered: you and Sam are not connected any more\. It said: too late/)
   sam.again()
   await until('it hears', () => sam.friends.list()[0].ended)
+  await settle()
+  assert.match(await turn(sam, '66666666-pay', '/s/code/shop'), /Mika ended the connection/)
+  const heard = () => sam.sessions.inbox().filter(m => /Mika ended the connection/.test(m.text)).length
+  assert.equal(heard(), 1)
+  sam.friends.stop()
+  sam.again()
+  await until('ended still', () => sam.friends.list()[0].ended)
+  await settle()
+  assert.equal(heard(), 1, 'once, not at each start')
   await until('hung up', () => mika.files.pairing === null)
 
   // An invite says one project and means it: Sam has another of Mika's, and is neither asked about it nor gives it away.

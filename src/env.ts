@@ -17,7 +17,7 @@ export const SETTINGS = {
   notify: 'all' as 'all' | 'asks' | 'off',
   /** The computer does not sleep while an agent works. */
   awake: true,
-  /** An idle agent is woken to read a message, not only at the person's next word. */
+  /** An idle agent is woken to read another agent's message, not only at the person's next word. What the person writes always wakes it. */
   wake: true,
 }
 export type Settings = typeof SETTINGS
@@ -36,7 +36,7 @@ export function setSettings(patch: Record<string, unknown>): Settings {
   const next = { ...settings() }
   for (const [key, value] of Object.entries(patch)) {
     if (key === 'spawns') {
-      if (!Number.isInteger(value) || (value as number) < 1 || (value as number) > 50) throw new Error('spawns takes a whole number, 1 to 50')
+      if (!Number.isInteger(value) || (value as number) < 0 || (value as number) > 50) throw new Error('spawns takes a whole number, 0 to 50; 0 starts none')
       next.spawns = value as number
     } else if (key === 'notify') {
       if (value !== 'all' && value !== 'asks' && value !== 'off') throw new Error('notify is all, asks or off')

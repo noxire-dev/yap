@@ -108,3 +108,4 @@ input::placeholder{color:var(--text-2)}input:focus{outline:2px solid var(--brigh
 .toast.bad{background:var(--fail)}.toast button{width:32px;height:32px;display:grid;place-items:center;border-radius:8px}.toast button:hover{background:#8885}.toast :focus-visible{outline-color:var(--on)}
 @keyframes rise{from{opacity:0;transform:translateY(10px)}}
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+.mine { display: grid; gap: 12px; padding: 4px 0 16px }

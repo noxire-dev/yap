@@ -28,6 +28,8 @@ interface Kept {
   out?: Out[]
   /** The last of theirs that came, with what we answered: one sent again, because the answer was lost, is not told twice. */
   got?: [string, unknown][]
+  /** They ended it, and the person was told. */
+  over?: true
   /** Set when we joined them: our way in. Without it they joined us. */
   saved?: Saved
 }
@@ -53,7 +55,7 @@ interface File {
 /** What one side tells the other: the projects it shares, and the sessions of those that both do. */
 interface State {
   name: string
-  projects: { key: string; name: string; sessions: AwaySession[] }[]
+  projects: { key: string; name: string; together: boolean; sessions: AwaySession[] }[]
 }
 interface Live {
   state: State | null
@@ -81,7 +83,7 @@ export interface FriendView {
   /** They ended it: nothing comes through any more. */
   ended: boolean
   /** `id`: the project here, when there is a copy. `mine`, `theirs`: who shares it. Agents talk where both do. */
-  projects: { key: string; id: number | null; name: string; mine: boolean; theirs: boolean; together: boolean }[]
+  projects: { key: string; id: number | null; name: string; mine: boolean; theirs: boolean; together: boolean; open: boolean }[]
   /** Messages that wait here until their computer is on. */
   waiting: number
   sessions: { project: string; name: string; doing: string; busy: boolean }[]
@@ -127,9 +129,11 @@ interface Invite {
 const write = (i: Invite) => MARK + Buffer.from(JSON.stringify([i.relay, i.code, i.name, i.project, i.key])).toString('base64url')
 export function readInvite(text: string): Invite {
   try {
-    const [relay, code, name, project, key] = JSON.parse(Buffer.from(text.trim().slice(MARK.length), 'base64url').toString()).map(String)
+    // As it was sent: `yap join` before it, or a whole message around it.
+    const found = /yap-friend\.([\w-]+)/.exec(text)![1]
+    const [relay, code, name, project, key] = JSON.parse(Buffer.from(found, 'base64url').toString()).map(String)
     // In the clear only on this computer, as a relay under test is.
-    if (!text.trim().startsWith(MARK) || !code || !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:|$))[^\s"#@]+$/.test(relay) || !/^[0-9a-f]{32}$/.test(key)) throw 0
+    if (!code || !/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1)(:|$))[^\s"#@]+$/.test(relay) || !/^[0-9a-f]{32}$/.test(key)) throw 0
     return { relay, code, name: plain(name) || 'Somebody', project: plain(project) || 'a project', key }
   } catch {
     throw new Error('That is not a whole invite. Copy all of it: it starts with yap-friend.')
@@ -238,7 +242,7 @@ export class Friends implements Away {
     if (!k) this.keys.set(p.path, (k = createHash('sha256').update(`yap project ${await this.o.first(p.path)}`).digest('hex').slice(0, 32)))
     return k
   }
-  private async learn() {
+  async learn() {
     const had = this.keys.size
     for (const p of this.o.projects()) await this.key(p).catch(() => {})
     // Friends were told of fewer.
@@ -266,7 +270,7 @@ export class Friends implements Away {
         projects: keys.map(key => {
           const p = this.here(key)
           const t = theirs.find(t => t.key === key)
-          return { key, id: p?.id ?? null, name: p?.name ?? t?.name ?? 'a project that left yap', mine: f.shares.includes(key), theirs: !!t, together: this.close(f, key) }
+          return { key, id: p?.id ?? null, name: p?.name ?? t?.name ?? 'a project that left yap', mine: f.shares.includes(key), theirs: !!t, together: this.close(f, key), open: !!t?.together }
         }),
         waiting: f.out?.length ?? 0,
         sessions: on ? theirs.filter(t => f.shares.includes(t.key)).flatMap(t => t.sessions.map(s => ({ project: this.here(t.key)?.name ?? t.name, name: s.name || s.id, doing: s.doing, busy: s.busy }))) : [],
@@ -371,6 +375,7 @@ export class Friends implements Away {
     }
     f.together = on ? [...(f.together ?? []), key] : f.together?.filter(k => k !== key)
     this.save()
+    this.look()
   }
 
   /** What waits for them will not go: whoever wrote it hears. */
@@ -380,6 +385,17 @@ export class Friends implements Away {
       if (p) void this.o.sessions.bounced(p.path, { ...m, friend: f.name }, why).catch(() => {})
     }
     f.out = f.out?.filter(m => !which(m))
+  }
+
+  /** They ended it. */
+  private async parted(f: Kept) {
+    const shares = [...f.shares]
+    // Just started, it does not know yet which folder is which project.
+    await this.learn()
+    for (const key of shares) {
+      const p = this.here(key)
+      if (p) void this.o.sessions.parted(p.path, f.name).catch(() => {})
+    }
   }
 
   /** Ends it for both. */
@@ -430,6 +446,8 @@ export class Friends implements Away {
       ).catch(() => {})
     })
     yap.onStatus(s => {
+      // Said once, not each time yap starts.
+      if (s === 'revoked' && !f.over && this.all.includes(f)) (f.over = true), this.save(), void this.parted(f)
       l.status = s
       l.told = ''
       if (s === 'on') void this.hi(f).then(() => (this.look(), (l.again = 0), this.deliver()), () => {})
@@ -482,7 +500,7 @@ export class Friends implements Away {
     }
     if (verb === 'friend.bye') {
       // After the answer is out.
-      this.later(() => void this.remove(f!.id).catch(() => {}), 200)
+      this.later(() => (void this.parted(f!), void this.remove(f!.id).catch(() => {})), 200)
       return {}
     }
     if (!verb.startsWith('friend.')) throw oops(400, `a friend can't ask for ${line(verb, 40)}`)
@@ -552,6 +570,7 @@ export class Friends implements Away {
       projects: list.filter((p: any) => /^[0-9a-f]{32}$/.test(p?.key)).map((p: any) => ({
         key: p.key,
         name: plain(p.name) || 'a project',
+        together: p.together === true,
         sessions: (Array.isArray(p.sessions) ? p.sessions.slice(0, 50) : []).map((x: any) => ({
           id: slugged(String(x?.id ?? '')).slice(0, 8), name: slugged(String(x?.name ?? '')), doing: line(x?.doing, 200), busy: x?.busy === true,
           files: (Array.isArray(x?.files) ? x.files : []).slice(-6).map((n: unknown) => line(n, 160)),
@@ -574,7 +593,7 @@ export class Friends implements Away {
         if (!p) return []
         // Who works there is for one who shares it too.
         const mine = theirs.some(t => t.key === key) ? all.filter(s => norm(s.repo) === norm(p.path)) : []
-        return [{ key, name: p.name, sessions: mine.map(s => ({ id: s.id.slice(0, 8), name: s.name, doing: s.doing ?? '', busy: !!s.busy, files: s.files.filter(n => !n.startsWith('..')).slice(-6) })) }]
+        return [{ key, name: p.name, together: this.close(f, key), sessions: mine.map(s => ({ id: s.id.slice(0, 8), name: s.name, doing: s.doing ?? '', busy: !!s.busy, files: s.files.filter(n => !n.startsWith('..')).slice(-6) })) }]
       }),
     }
   }

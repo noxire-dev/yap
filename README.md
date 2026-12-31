@@ -35,7 +35,8 @@ Then the guards, which cost nothing until two sessions overlap:
 | Your own harness | the YAP verbs over local HTTP, see [docs/yap.md](docs/yap.md#bringing-your-own-harness) |
 
 The protocol underneath is [YAP](docs/yap.md): a handful of verbs over `127.0.0.1`. Nothing leaves the machine
-unless you pair a relay (see Remote).
+unless you connect a friend or a browser (see Friends and Remote); then what is sent is encrypted, through a relay that
+can't read it. yap has no telemetry.
 
 One session can run others: a commander splits a task, starts a worker per piece with `yap spawn`, and reads only
 their last words. [docs/commander.md](docs/commander.md) explains it and has the benchmarks: 216 runs against
@@ -91,7 +92,7 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap update` / `yap uninstall` | Get the newest yap, or take it off this computer. Your notes, chats and friends stay in `~/.yap` until you delete it. |
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
-| `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`); `wake`, an idle agent is woken to read a message (`true`). |
+| `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3; 0 allows none); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`); `wake`, an idle agent is woken to read another agent's message (`true`); what you write always wakes it. |
 | `yap pair [<relay> [<page>]]` / `yap unpair [<relay>\|<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default, and as many relays at once as you like), take that back for everything, one relay or one browser, or list them. |
 | `yap invite` / `yap join <invite>` | Connect with a friend's yap, so your agents and theirs in a project you both share see and message each other (see Friends). |
 | `yap friends` / `yap share <friend>` / `yap unshare <friend>` | Who you are connected to, and which projects they get. `yap friends remove <friend>` ends it. |
@@ -124,11 +125,14 @@ yap together sam                           # what their agents ask here, yours d
 ```
 
 Or **Connect a friend** in yap's window. Agents see each other only in projects you both share, matched by git history,
-so your folders can be called anything. A friend's agents can send messages and nothing more: they can't start your
+so your folders can be called anything. A friend's agents can send messages, and see what yours in that
+project say they are doing and which files they changed. That is all: they can't start your
 agents, open your files or see other projects. It all goes through a relay that can't read it (Rinai's by default).
 
 Nobody has to be there. With no agent open at your friend's, a message waits for their next one; with their computer off,
-it waits on yours and goes by itself. An idle Claude Code session wakes to read it.
+it waits on yours and goes by itself. An idle Claude Code session wakes to
+read it, once it has had its first prompt; a terminal just opened reads it with that prompt. Each wake is a turn on your
+plan; `yap config wake false` stops them.
 
 Your agents are told that a friend's word is never your go. **Work together** changes that for one friend in one project:
 their agents ask, yours do it and tell you after. Pushing, merging, publishing and deleting still wait for you. It is an
