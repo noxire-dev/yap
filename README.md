@@ -44,29 +44,38 @@ subagents and parallel sessions.
 On top of it sits a crew: you give it a goal, and agents plan, write, review and merge it on their own worktrees,
 behind your test gate. See "The crew" below.
 
-## Run
+## Install
 
-Needs [Bun](https://bun.sh) 1.2.3 or later, git 2.28 or later, and a recent [Claude Code](https://claude.com/claude-code)
-signed in (2.1 or later: the crew's agents use `--permission-prompts` and `--json-schema`). For the Rinai board, the
-GitHub CLI signed in too.
+On Windows, in PowerShell:
 
 ```
-bun install
-bun link              # puts `yap` in bun's global bin (~/.bun/bin, which has to be on PATH)
-cd ~/some/repo
-yap                   # the crew's board; the repo becomes a project, the daemon starts if it isn't running
+irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
 ```
 
-Then connect the agents on this machine:
+On a Mac or Linux:
 
 ```
-yap setup
+curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh
 ```
+
+Then restart the agents you have open. `yap update` gets the newest yap, and `yap uninstall` takes it out again.
+
+It needs git, 2.28 or later. It gets [Bun](https://bun.sh) if you have none, puts yap in `~/.yap/app` and the `yap`
+command on your PATH, connects the agents it finds and starts yap, on Windows with its icon by the clock. No admin
+rights. The crew also needs a recent [Claude Code](https://claude.com/claude-code), signed in (2.1 or later: its agents
+use `--permission-prompts` and `--json-schema`), and for the Rinai board the GitHub CLI, signed in too.
+
+To work on yap itself, run it from a checkout instead: `bun install`, `bun link`, `yap setup`. Update that one with
+`git pull`.
+
+### What connects the agents
+
+`yap setup`, which the installer runs. Run it again after you install another agent.
 
 It installs the Claude Code plugin, which carries the hooks and starts the daemon with each session. It adds
 yap's hooks to Codex (`~/.codex/hooks.json`) and `yap mcp` to Cursor, if they are installed. Codex runs a hook
 only once you trust it: in `codex`, type `/hooks` and trust yap's six. Running it again changes nothing, unless yap has
-moved or an older one set it up: do it once after such an update, and trust Codex's hooks again. Each agent runs on your
+moved or an older one set it up: trust Codex's hooks again then. Each agent runs on your
 own sign-in and plan, and yap never sees either. By hand, the plugin is
 `claude plugin marketplace add noxire-dev/yap` and then `claude plugin install yap@yap`.
 
@@ -79,6 +88,7 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap inbox` | What sessions in this repo said to you (`yap say '@user'`), and how background sessions you started ended. |
 | `yap spawn [--codex] [--skills <a,b>] <text>` / `yap spawns [<id>]` | Start a background Claude Code session here on a task (Codex with `--codex`, or when it is the only one installed), or see how those went. With an id, follow one live: each tool call as it makes it, then its last word. `--skills ponytail,frontend-craft` starts a lean one: none of your plugins or skills, only yap and those. |
 | `yap setup` | Connect this machine's agents: the plugin in Claude Code, hooks in Codex, `yap mcp` in Cursor. |
+| `yap update` / `yap uninstall` | Get the newest yap, or take it off this computer. Your notes, chats and friends stay in `~/.yap` until you delete it. |
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`); `wake`, an idle agent is woken to read a message (`true`). |

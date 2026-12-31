@@ -345,14 +345,19 @@ function meetPage() {
     (joining || projects.length > 0) && h('div', { class: 'acts', key: 'acts' }, joining ? button('Connect', join, { cls: 'main', name: 'join' }) : button('Make an invite', invite, { cls: 'main', name: 'invite' })),
     h('p', { class: 'hint', key: 'what' }, 'Agents in the shared project see each other and send messages. A friend sees what yours are doing there and which files they changed, but can’t start them, open a file or see your other projects. The relay in between can read none of it.'))
 }
+/** As in src/install.ts. */
+const INSTALLER = `  Windows:    irm https://raw.githubusercontent.com/noxire-dev/yap/main/install.ps1 | iex
+  Mac, Linux: curl -fsSL https://raw.githubusercontent.com/noxire-dev/yap/main/install.sh | sh`
 function invitePage(i) {
   const left = Math.max(0, i.until - now())
   if (!left) return page('Connect a friend', h('p', { key: 'over' }, 'That invite has run out.'), h('div', { class: 'acts', key: 'acts' }, button('Make a new one', () => ((s.invite = null), meet()), { cls: 'main' })))
   const copy = () => navigator.clipboard.writeText(i.text).then(() => ((i.copied = true), draw(), setTimeout(() => ((i.copied = false), draw()), 2000)), () => say('Select the invite and copy it.', true))
+  const steps = `1. Install yap, if you don't have it. In a terminal:\n${INSTALLER}\n2. yap join ${i.text}`
+  const copySteps = () => navigator.clipboard.writeText(steps).then(() => say('Copied, with how to install yap.'), () => say('Select the invite and copy it.', true))
   return page(`Share ${i.project}`,
-    h('p', { key: 'how' }, 'Send this to your friend. In their yap they choose Connect a friend, then I have an invite.'),
+    h('p', { key: 'how' }, 'Send this to your friend. In their yap they choose Connect a friend, then I have an invite. No yap there yet? Send it with the install steps.'),
     h('output', { class: 'code one', tabindex: 0, key: 'code' }, i.text),
-    h('div', { class: 'acts', key: 'acts' }, button(i.copied ? 'Copied' : 'Copy the invite', copy, { cls: 'main' }), button('Cancel', uninvite)),
+    h('div', { class: 'acts', key: 'acts' }, button(i.copied ? 'Copied' : 'Copy', copy, { cls: 'main' }), button('With install steps', copySteps), button('Cancel', uninvite)),
     h('p', { class: 'hint', key: 'left' }, `Works once, for ${Math.floor(left / 60_000)}:${String(Math.floor(left / 1000) % 60).padStart(2, '0')} more. Whoever uses it first is let in, so send it to your friend only.`))
 }
 /** Closes the invite, and ends it. */

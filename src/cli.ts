@@ -10,6 +10,7 @@ import { SETTINGS, type Settings, build, dir, home, port, setSettings, settings,
 import { STALE, ago } from './sessions'
 import { hookLauncher, kept, own, spawn, spawnSync, which } from './start'
 import { login } from './startup'
+import { INSTALLER, installed, uninstall, update } from './install'
 import { build as buildTray, busy, chatting, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
 import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
@@ -29,6 +30,9 @@ yap gate [<cmd>]    the command run on every merged result before the base moves
 yap forget [name]   take this repo's project (or the named one) off the board
 yap herdr <board|new|go> [popup|tab]   what the Herdr plugin's actions run
 yap setup           connect this machine's agents: the plugin in Claude Code, yap's tools in Codex and Cursor
+yap update          get the newest yap, and connect the agents again
+yap uninstall [--yes]  take yap off this computer: its plugin, hooks, icon and command. What it knows stays in
+                    ~/.yap; --yes also while agents are working
 yap hooks           how to get the Claude Code hooks (the plugin), and takes out ones an older yap installed
 yap sessions        the Claude Code sessions the hooks have seen, and what each is doing
 yap say [--next] [--question|--blocker] [--re <id>] [--repo <name>] ['@id'] <text>
@@ -292,16 +296,22 @@ async function here(init = false) {
  * `yap setup`: every agent on this machine, connected. Claude Code gets the plugin (hooks, which can stop a
  * command); Codex and Cursor get `yap mcp`. Each runs on its own sign-in and plan; yap never sees either.
  */
-function setup() {
+function setup(installer = false) {
   const has = (bin: string) => !!which(bin)
   const run = (...cmd: string[]) => spawnSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'] })
   const out: string[] = []
 
   const removed = unhook()
+  const plugin = /\byap@yap\b/.test(has('claude') ? run('claude', 'plugin', 'list').stdout.toString() : '')
+  // The plugin reads this copy, so an update is one update. Added again, it takes the place of one that came from GitHub.
+  const add = () => run('claude', 'plugin', 'marketplace', 'add', dir)
   if (!has('claude')) out.push('Claude Code: not installed. Install it, sign in, then run `yap setup` again.')
-  else if (/\byap@yap\b/.test(run('claude', 'plugin', 'list').stdout.toString())) out.push('Claude Code: the yap plugin is already in.')
-  else {
-    run('claude', 'plugin', 'marketplace', 'add', 'noxire-dev/yap')
+  else if (plugin) {
+    // A Claude Code that keeps a copy of a plugin takes the new one.
+    if (installed && add().success) run('claude', 'plugin', 'update', 'yap@yap')
+    out.push('Claude Code: the yap plugin is already in.')
+  } else {
+    add()
     const r = run('claude', 'plugin', 'install', 'yap@yap')
     out.push(r.success ? 'Claude Code: installed the yap plugin. Sessions started from now on use it.' : `Claude Code: installing the plugin failed (${r.stderr.toString().trim() || r.exitCode}). Run \`claude plugin install yap@yap\`.`)
   }
@@ -366,6 +376,8 @@ function setup() {
       out.push(`Cursor: added yap to ${file}.`)
     }
   }
+  // The installer's reader wants what was done, not what is missing.
+  if (installer) return out.filter(l => !/^(Codex|Cursor): not installed/.test(l)).join('\n')
   out.push(`Another agent that takes MCP servers: ${now}`)
   out.push('', "Each agent runs on your own plan: sign in inside it if you haven't (`claude`, `codex login`). yap never sees the sign-in.")
   return out.join('\n')
@@ -471,6 +483,9 @@ try {
   }
   else if (cmd === 'start') {
     await daemon()
+    const s = await running()
+    if (s && s.dir !== dir) console.log(`yap already runs from another copy, ${s.dir}. \`yap stop\`, then \`yap start\` runs this one`)
+    else if (s && s.build !== build) console.log('an older yap still runs, because agents are working. The first `yap` command after they are done starts the new one')
     // From the icon: a newer yap.exe is made ready for its next start. From an older yap's login entry: the icon takes over.
     if (rest[0] === '--tray') {
       try {
@@ -644,7 +659,7 @@ try {
     try {
       if (p) {
         const { invite } = await api.send('POST', '/api/friends/invite', { project: p.id, me: name })
-        console.log(`Send this to your friend. It works once, for ten minutes, and lets their agents and yours talk in ${p.name}:\n\n  yap join ${invite}\n\nIn yap's window: Connect a friend, then I have an invite. Whoever uses it first is let in, so send it to them only.`)
+        console.log(`Send this to your friend. It works once, for ten minutes, and lets their agents and yours talk in ${p.name}:\n\n  yap join ${invite}\n\nIn yap's window: Connect a friend, then I have an invite. Whoever uses it first is let in, so send it to them only.\n\nNo yap on their computer yet? This installs it:\n\n${INSTALLER}`)
       } else {
         const r = await api.send('POST', '/api/friends/join', { invite: rest[0], me: name })
         console.log(r.here ? `connected with ${r.name}: agents in ${r.project} on both computers see each other now` : `connected with ${r.name}. You have no copy of ${r.project} in yap yet: clone it, run \`yap init\` in it, then \`yap share ${r.name}\``)
@@ -775,7 +790,11 @@ try {
   } else if (cmd === 'hook') {
     await hook(rest[0] ?? '', rest[1] === 'codex')
   } else if (cmd === 'setup') {
-    console.log(setup())
+    console.log(setup(rest[0] === '--installer'))
+  } else if (cmd === 'update') {
+    console.log(update())
+  } else if (cmd === 'uninstall') {
+    console.log(uninstall(rest.includes('--yes')))
   } else if (cmd === 'mcp') {
     await mcp()
   } else if (cmd === 'hooks') {

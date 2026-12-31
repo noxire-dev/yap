@@ -43,6 +43,9 @@ A verb, a field or a message shape lives in all of these. Before finishing, say 
 - After a change to the line (`relay/`, `src/line.ts`, `src/bridge.ts`, `sdk/remote.ts`): `cd relay && bun run check`,
   the relay in workerd with the real ends, about 15 s. `src/line.check.ts` has the relay's owner as the attacker: a
   defence added there comes with an attack that fails without it. Rinai's own relay ships with `bun run deploy:rinai`; `wrangler.jsonc` is everyone else's.
+- After a change to `install.sh`, `install.ps1` or `src/install.ts`: push to a `ci/…` branch. CI installs, updates and uninstalls
+  on a clean Windows, Mac and Linux. Main is what people install, so a red main is a broken installer. On this machine only
+  with `YAP_HOME`, `BUN_INSTALL`, `CLAUDE_CONFIG_DIR`, `USERPROFILE` (or `HOME`), `YAP_PORT` and `YAP_NO_PATH=1` set to throwaway ones.
 - A new surface rule that a file can show goes in `src/repo.check.ts`, not only in this list.
 - Proof fits the bug: logic, state or storage gets a failing case first. A new verb or field gets a case that goes
   through the `/yap` handler (`local(reg)`), not only `Sessions` directly.

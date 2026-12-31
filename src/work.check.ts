@@ -11,6 +11,7 @@ import { Chats } from './chat'
 import type { AgentInfo, AgentRun, Project } from './ports'
 import { Runs, freePort, urlIn } from './run'
 import { Sessions } from './sessions'
+import { withoutHooks } from './install'
 import { hookLauncher, own, spawn, spawnSync, which } from './start'
 import { SqliteStore } from './store'
 import { LocalWorkspace } from './workspace'
@@ -662,6 +663,11 @@ async function folder() {
     const shell = process.platform === 'win32' ? ['cmd', '/C'] : ['sh', '-c']
     for (const windowsVerbatimArguments of process.platform === 'win32' ? [true, false] : [false]) assert.match(run([...shell, hook.command], { windowsVerbatimArguments }), /^yap  /, 'the hook runs yap')
   }
+  // `yap uninstall` takes its own out of Codex's hooks, an older yap's too, and nobody else's.
+  const { command } = hookLauncher(home)
+  const hook = (c: string) => ({ hooks: [{ type: 'command', command: c }] })
+  assert.deepEqual(withoutHooks({ a: 1, hooks: { Stop: [hook('mine'), hook(`${command} stop codex`)], SessionEnd: [hook('yap hook end codex')] } }, command), { a: 1, hooks: { Stop: [hook('mine')] } })
+  assert.equal(withoutHooks({ hooks: { Stop: [hook('mine')] } }, command), null)
   const sh = which('sh')
   if (sh) {
     const line = JSON.parse(readFileSync(join(import.meta.dir, '..', 'hooks', 'hooks.json'), 'utf8')).hooks.SessionStart[0].hooks[0].command.split(' >/dev/null')[0]

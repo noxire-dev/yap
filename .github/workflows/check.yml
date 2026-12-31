@@ -1,7 +1,7 @@
 name: check
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/**']
   pull_request:
 permissions:
   contents: read
@@ -16,3 +16,57 @@ jobs:
       # The checks make commits, and this machine has nobody to make them as.
       - run: git config --global user.name check && git config --global user.email check@localhost
       - run: bun run check
+
+  # The installers as a person runs them, on a computer with no Bun and no yap: in, seen working from a new shell, out.
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      YAP_REPO: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: mkdir -p ~/.cursor && git config --global --add safe.directory '*'
+        shell: bash
+      - name: Install on Windows
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | iex
+          if ($LASTEXITCODE) { exit 1 }
+          yap status
+      - name: Use it from a new terminal, and take it out
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          $env:Path = [Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
+          yap status; if ($LASTEXITCODE) { exit 1 }
+          yap update; if ($LASTEXITCODE) { exit 1 }
+          if (-not (Select-String -Quiet no-env-file ~\.cursor\mcp.json)) { throw 'Cursor is not connected' }
+          yap uninstall; if ($LASTEXITCODE) { exit 1 }
+          Start-Sleep 5
+          if (Get-Command yap -ErrorAction SilentlyContinue) { throw 'yap is still there' }
+          if (Test-Path ~\.yap\app) { throw 'the app is still there' }
+          if (Select-String -Quiet no-env-file ~\.cursor\mcp.json) { throw 'Cursor still has yap' }
+      - name: Install on Mac and Linux
+        if: runner.os != 'Windows'
+        run: |
+          export SHELL=/bin/${{ runner.os == 'macOS' && 'zsh' || 'bash' }}
+          cat install.sh | sh
+          cat > use.sh <<'E'
+          set -e
+          yap status
+          yap update
+          grep -q no-env-file ~/.cursor/mcp.json
+          yap uninstall
+          # Not `! …`: set -e lets that pass. And the shell remembers where yap was.
+          hash -r
+          ls -l ~/.bun/bin
+          if command -v yap || test -L ~/.bun/bin/yap; then echo 'yap is still there'; exit 1; fi
+          if test -e ~/.yap/app; then echo 'the app is still there'; exit 1; fi
+          if grep no-env-file ~/.cursor/mcp.json; then echo 'Cursor still has yap'; exit 1; fi
+          E
+          $SHELL -ic 'bash use.sh'

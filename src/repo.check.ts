@@ -1,6 +1,7 @@
 // The repo's own rules, run: what AGENTS.md's "Hit every surface" asks for that a file can show.
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
+import { INSTALLER } from './install'
 import { ALL } from './wire'
 
 const read = (p: string) => readFileSync(new URL(`../${p}`, import.meta.url), 'utf8')
@@ -42,5 +43,11 @@ for (const [, line] of read('hooks/hooks.json').matchAll(/\bbun ([^;>]*)/g)) ass
 
 // The plugin's hook script is LF: sh on Windows chokes on CRLF.
 assert.ok(!read('hooks/yap.sh').includes('\r'), 'hooks/yap.sh has CRLF line endings')
+
+// The installers: LF for sh, ASCII for Windows PowerShell, and the same two lines wherever a person reads them.
+assert.ok(!read('install.sh').includes('\r'), 'install.sh has CRLF line endings')
+assert.match(read('install.ps1'), /^[\x00-\x7f]*$/, 'install.ps1 is not ASCII')
+for (const line of INSTALLER.split('\n').map(l => l.replace(/^.*?: +/, '')))
+  for (const f of ['README.md', 'src/app/app.js', line.includes('.ps1') ? 'install.ps1' : 'install.sh']) assert.ok(read(f).includes(line), `${f} doesn't have the install line ${line}`)
 
 console.log('repo ok')
