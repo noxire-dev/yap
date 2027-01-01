@@ -52,12 +52,6 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { path: s, why: s, release: s } },
   },
   {
-    name: 'yap_approve',
-    description:
-      'Ask the user, on their screen, for a yes to `text` that every session in this repo may act on for a day, when another session will do the work: say exactly what may be done, in 300 characters at most. It waits up to two minutes for them. Without `text` it lists what they approved that still stands; `revoke` with an id takes one back.',
-    inputSchema: { type: 'object', properties: { text: s, revoke: s } },
-  },
-  {
     name: 'yap_spawn',
     description:
       'Start a background agent session in this repo on a task: Claude Code, or Codex with agent "codex". It is a peer you can message; its last word comes back to you as a message. `skills` (Claude Code only) makes it lean: none of the user\'s plugins or skills, only yap and these, each an installed plugin\'s name (ponytail) or a skill in ~/.claude/skills (frontend-craft).',
@@ -78,8 +72,6 @@ const tools = (text: string) =>
     .replace(/`yap say '?@[^`]*`/g, 'yap_say')
     .replace(/`yap note <text>`/g, 'yap_note')
     .replace(/`yap say --question '?@user'? <text>`/g, 'yap_say to "user" with kind "question"')
-    .replace(/`yap approve <text>`/g, 'yap_approve')
-    .replace(/`yap approvals`/g, 'yap_approve without text')
     .replace(/`yap doing <text>`/g, 'yap_doing')
     .replace(/`yap claim <path> <why>`/g, 'yap_claim')
     .replace(/`yap release <id>`/g, 'yap_claim with release')
@@ -141,12 +133,6 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
     if (a.take_back) return (await yap.withdraw(String(a.take_back)), 'taken back')
     const all = await yap.waiting(me.cwd)
     return all.length ? all.map(w => `${w.id.slice(0, 8)} from ${w.from} for ${w.to === 'next' ? 'whoever is next' : w.to}${w.read ? `, read by @${w.read.by}` : ''}: ${w.text}`).join('\n') : 'nothing waits'
-  }
-  if (name === 'yap_approve') {
-    if (a.revoke) return (await yap.revoke(me.cwd, String(a.revoke)), 'taken back')
-    if (a.text) return `the user said yes; every session here can go by it (${(await me.approve(String(a.text))).id.slice(0, 8)})`
-    const all = await yap.approvals(me.cwd)
-    return all.length ? all.map(x => `${x.id.slice(0, 8)}, until ${new Date(x.until).toLocaleString()}: ${x.text}`).join('\n') : 'nothing is approved here'
   }
   if (name === 'yap_doing') return (await me.doing(String(a.text ?? '')), a.text ? 'the others see it next to your name' : 'cleared')
   if (name === 'yap_note') return `pinned #${(await me.note(String(a.text ?? ''), a.replaces == null ? undefined : Number(a.replaces))).id}`

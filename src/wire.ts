@@ -1,7 +1,7 @@
 import { PROTOCOL, type Sessions, VERBS, type Verb } from './sessions'
 
 /** Everything `/yap/<verb>` takes: the agent's own verbs, then the ones about the repo. */
-export const ALL = [...VERBS, 'say', 'note', 'unnote', 'spawn', 'claim', 'release', 'doing', 'hello', 'sessions', 'notes', 'spawns', 'claims', 'inbox', 'away', 'waiting', 'withdraw', 'approve', 'approvals', 'revoke']
+export const ALL = [...VERBS, 'say', 'note', 'unnote', 'spawn', 'claim', 'release', 'doing', 'hello', 'sessions', 'notes', 'spawns', 'claims', 'inbox', 'away', 'waiting', 'withdraw']
 
 /** spawn's `skills`: a list of names, or one string of them separated by commas. */
 const skills = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(',') : undefined)
@@ -18,9 +18,6 @@ export function local(sessions: Sessions) {
     if (verb === 'claim') return sessions.claim({ from: str('session'), cwd, path: String(b.path ?? ''), why: String(b.why ?? '') })
     if (verb === 'release') return sessions.release({ from: str('session'), id: str('id'), all: b.all === true })
     if (verb === 'doing') return sessions.doing({ from: str('session'), cwd, text: String(b.text ?? '') })
-    if (verb === 'approve') return sessions.approve({ from: str('session'), cwd, text: String(b.text ?? '') })
-    if (verb === 'approvals') return sessions.approvedIn(cwd)
-    if (verb === 'revoke') return sessions.revoke({ from: str('session'), cwd, id: str('id') ?? '' }).then(() => ({}))
     if (verb === 'inbox') return sessions.inboxIn(cwd, Number(b.since) || 0)
     if (verb === 'claims') return sessions.claims(cwd)
     if (verb === 'hello') return { ...PROTOCOL, verbs: ALL }

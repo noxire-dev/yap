@@ -108,7 +108,6 @@ void chats.agents()
 if (process.platform !== 'win32') for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(s, () => process.exit(0))
 const answerRemote = remote(sessions, () => store.projects(), chats)
 const answerLocal = local(sessions)
-sessions.vouch = q => vouch(q)
 const relays = new Relays({
   file: secretFile('bridge.json'),
   store,

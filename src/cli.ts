@@ -76,10 +76,6 @@ yap notes [<id>]    this repo's board, or one note of it
 yap claim <path> <why>   tell the other sessions you're working under that file or directory; they're warned before editing there
 yap release <id> | --mine   end a claim early, or every one of yours
 yap claims          this repo's live claims, every worktree
-yap approve <text>  ask the user for a yes, on their screen, that every session in this repo may act on for a day:
-                    nobody has to carry a go from one agent to the next
-yap approvals       what the user approved in this repo that still stands
-yap revoke <id>     take an approval back
 yap start | stop    the daemon in the background; stop kills running agents and requeues their tickets. With the icon on,
                     yap comes back by itself: \`yap quit\` ends both
 yap serve           the daemon in the foreground
@@ -626,20 +622,6 @@ try {
     } else {
       const r = await api.send('POST', '/yap/claim', { session: me, cwd, path: rest.shift() ?? '', why: rest.join(' ') })
       console.log(r.held ? `already claimed: ${r.held.path} by @${r.held.name}, ${r.held.why}. Ask them first: yap say '@${r.held.name}' <text>` : `claimed as ${r.id}: the others are warned before they edit there, for 20 minutes past your last edit under it. \`yap release ${r.id}\` ends it.`)
-    }
-  } else if (cmd === 'approve' || cmd === 'approvals' || cmd === 'revoke') {
-    await daemon()
-    const cwd = target()
-    if (cmd === 'approve') {
-      const a = await api.send('POST', '/yap/approve', { session: me, cwd, text: rest.join(' ') })
-      console.log(`approved as ${a.id.slice(0, 8)}, until ${new Date(a.until).toLocaleString()}: every session in this repo can go by it. \`yap revoke ${a.id.slice(0, 8)}\` takes it back.`)
-    } else if (cmd === 'revoke') {
-      if (!rest[0]) throw new Error('yap revoke <id>; `yap approvals` lists them')
-      await api.send('POST', '/yap/revoke', { session: me, cwd, id: rest[0] })
-      console.log(`took ${rest[0]} back: agents ask you again`)
-    } else {
-      const all: { id: string; text: string; by: string; until: number }[] = await api.send('POST', '/yap/approvals', { cwd })
-      console.log(all.length ? all.map(a => `${a.id.slice(0, 8)}  until ${new Date(a.until).toLocaleString()}, asked by ${a.by}\n          ${a.text}`).join('\n') : 'nothing is approved here')
     }
   } else if (cmd === 'spawn') {
     await daemon()
