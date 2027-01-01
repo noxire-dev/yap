@@ -138,6 +138,16 @@ export interface Note {
   text: string
 }
 
+/** What `recall` found: a note on any repo's board (`where` is the repo), or a memory file (`where` is its path). */
+export interface Memory {
+  kind: 'note' | 'memory'
+  where: string
+  id?: number
+  author: string
+  at: number
+  text: string
+}
+
 export interface Spawn {
   id: string
   name: string
@@ -253,6 +263,11 @@ export class YapLocal {
   /** The repo's board, newest first. */
   notes(cwd: string) {
     return this.call<Note[]>('notes', { cwd })
+  }
+
+  /** What is written down about `text` in any repo on this computer, best first; `#<id>` is that note in full. */
+  recall(text: string) {
+    return this.call<Memory[]>('recall', { text })
   }
 
   /** Background sessions started in the repo, newest first. `id` (a prefix) picks one, with its `log` after line `since`. */

@@ -1,7 +1,7 @@
 import { PROTOCOL, type Sessions, VERBS, type Verb } from './sessions'
 
 /** Everything `/yap/<verb>` takes: the agent's own verbs, then the ones about the repo. */
-export const ALL = [...VERBS, 'say', 'note', 'unnote', 'spawn', 'claim', 'release', 'doing', 'hello', 'sessions', 'notes', 'spawns', 'claims', 'inbox', 'away', 'waiting', 'withdraw']
+export const ALL = [...VERBS, 'say', 'note', 'unnote', 'spawn', 'claim', 'release', 'doing', 'hello', 'sessions', 'notes', 'recall', 'spawns', 'claims', 'inbox', 'away', 'waiting', 'withdraw']
 
 /** spawn's `skills`: a list of names, or one string of them separated by commas. */
 const skills = (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === 'string' ? v.split(',') : undefined)
@@ -27,6 +27,7 @@ export function local(sessions: Sessions) {
     if (verb === 'waiting') return sessions.waitingIn(cwd)
     if (verb === 'withdraw') return sessions.withdraw(str('id') ?? '')
     if (verb === 'notes') return sessions.notes(cwd)
+    if (verb === 'recall') return sessions.recall(String(b.text ?? ''))
     if (verb === 'spawns') return sessions.spawnsIn(cwd, str('id'), Number(b.since) || 0)
     if (!VERBS.includes(verb as Verb)) throw new Error(`no verb ${verb}; YAP has ${ALL.join(', ')}`)
     return sessions.yap(verb as Verb, {

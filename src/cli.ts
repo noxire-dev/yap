@@ -11,6 +11,7 @@ import { STALE, ago } from './sessions'
 import { hookLauncher, kept, own, spawn, spawnSync, which } from './start'
 import { login } from './startup'
 import { installed, steps, uninstall, update } from './install'
+import { HINT, told } from './memory'
 import { build as buildTray, busy, chatting, leave, loginCommand, renewLogin, tray, trayOn } from './tray'
 import { browse, openWindow, proof } from './window'
 import { type Client, type State, Tui, reader, sheet, status, useColor } from './tui'
@@ -73,6 +74,7 @@ yap together <friend> [off]  in this repo, their agents may ask yours for work a
 yap note [--replaces <id>] <text>  pin a note on this repo's board for every session, now and later; --replaces
                     takes the note it supersedes down in the same step, -d <id> takes one down
 yap notes [<id>]    this repo's board, or one note of it
+yap recall <words>  search every repo's notes and Claude Code's memory files on this computer; #<id> is one note in full
 yap claim <path> <why>   tell the other sessions you're working under that file or directory; they're warned before editing there
 yap release <id> | --mine   end a claim early, or every one of yours
 yap claims          this repo's live claims, every worktree
@@ -788,6 +790,10 @@ try {
       if (rest[0] && !one.length) throw new Error(`no note ${rest[0]} on this repo's board`)
       console.log(one.length ? one.map(n => `#${n.id}  ${ago(n.ts)}${Date.now() - n.ts > STALE ? ', may be stale' : ''}  ${n.author}\n      ${n.text}`).join('\n') : 'the board is empty')
     }
+  } else if (cmd === 'recall') {
+    await daemon()
+    const found = await api.send('POST', '/yap/recall', { cwd: target(), text: rest.join(' ') })
+    console.log(found.length ? `${told(found, Date.now())}${me ? `\n\n${HINT}` : ''}` : 'nothing written down about that')
   } else if (cmd === 'hook') {
     await hook(rest[0] ?? '', rest[1] === 'codex')
   } else if (cmd === 'setup') {

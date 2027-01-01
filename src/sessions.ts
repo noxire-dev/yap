@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { basename, dirname, isAbsolute, relative, resolve } from 'node:path'
+import { type Memory, search } from './memory'
 import type { Agent, AgentRunner, Panes, Store, Workspace } from './ports'
 
 /**
  * What `hello` answers. The version marks the spec a daemon follows and gates nothing: a client ignores what it
  * doesn't know. Extensions are the parts past the core, by short name, detected and never negotiated.
  */
-export const PROTOCOL = { protocol: 'yap', version: 1, extensions: ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox', 'friends', 'waiting'] }
+export const PROTOCOL = { protocol: 'yap', version: 1, extensions: ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox', 'friends', 'waiting', 'recall'] }
+
+/** How a session learns that other repos' notes are there to search. */
+const RECALL = "When the user refers to something done before, or you are about to work out what another repo of theirs already solved, run `yap recall <words>` first: it searches the notes and memory of every repo on this computer, quicker than going through the disk."
 
 /** What `say` takes as `to` for the person rather than a peer: it goes to the user's inbox. */
 export const USER = 'user'
@@ -477,6 +481,8 @@ export class Sessions {
   private seq = 0
   /** Set by `Friends`, which needs this first. */
   away?: Away
+  /** What the agents on this computer remember by themselves, for `recall`. */
+  memories?: () => Promise<Memory[]>
   /** What sessions said to the user, oldest first; `inbox` reads it. */
   private toUser: UserMessage[] = []
   /** What was left for whoever comes next, oldest first. */
@@ -879,7 +885,7 @@ export class Sessions {
 
   /** How to use yap, and who this session is: told once, at join. */
   private you(s: Session) {
-    return `You are session @${this.tag(s)}. Message the others with \`yap say '@<session>' <text>\` or \`yap say <text>\` for all of them. Leave one for whoever works here next with \`yap say --next <text>\`: they read it once, as they start. Pin what a later session will need (a decision, results, where things stand) with \`yap note <text>\`, and take a note down with \`yap note -d <id>\` once it no longer holds. Working under a directory peers are also in: \`yap claim <path> <why>\` warns them off, \`yap release <id>\` when done.`
+    return `You are session @${this.tag(s)}. Message the others with \`yap say '@<session>' <text>\` or \`yap say <text>\` for all of them. Leave one for whoever works here next with \`yap say --next <text>\`: they read it once, as they start. Pin what a later session will need (a decision, results, where things stand) with \`yap note <text>\`, and take a note down with \`yap note -d <id>\` once it no longer holds. ${RECALL} Working under a directory peers are also in: \`yap claim <path> <why>\` warns them off, \`yap release <id>\` when done.`
   }
 
   /** Live claims by its peers, in any worktree of the repo. */
@@ -933,7 +939,7 @@ export class Sessions {
     if (stale) board.push(`Notes marked "may be stale" are over a day old. If you can tell one no longer holds, take it down; if you can't, don't act on it without checking.`)
     if (old) board.push(`${old} note${old > 1 ? 's' : ''} over a week old ${old > 1 ? 'are' : 'is'} not shown: \`yap notes\`.`)
     this.know(s, theirs, people)
-    if (!spawned && !lines.length && !board.length && !away.length) return ''
+    if (!spawned && !lines.length && !board.length && !away.length) return this.store.allNotes().length ? RECALL : ''
     return [
       ...(lines.length
         ? [`Other agents are working in this repository right now. Don't redo their work, and re-read a file listed here before you edit it:`, ...lines]
@@ -1037,6 +1043,21 @@ export class Sessions {
 
   async notes(cwd: string) {
     return this.store.notes((await this.root(cwd)).repo)
+  }
+
+  /**
+   * What is written down anywhere on this computer about `text`: every repo's notes, and the agents' own memory, best
+   * first. `#<id>` is that one note, whole. Only for who works here: a friend's yap and the web have no way to call it.
+   */
+  async recall(text: string): Promise<Memory[]> {
+    const query = text.trim()
+    if (!query) throw new Error('say what to look for')
+    const notes = this.store.allNotes().map((n): Memory => ({ kind: 'note', where: basename(checkout(n.repo)), id: n.id, author: n.author, at: n.ts, text: n.text }))
+    const id = /^#(\d+)$/.exec(query)?.[1]
+    if (!id) return search([...notes, ...((await this.memories?.()) ?? [])], query)
+    const one = notes.filter(n => n.id === Number(id))
+    if (!one.length) throw new Error(`no note #${id}`)
+    return one
   }
 
   async unnote(cwd: string, id: number) {

@@ -19,6 +19,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { events, local } from './wire'
+import { claudeMemories } from './memory'
 import { rpc } from './mcp'
 import { Idle, once } from './idle'
 import { BoardWatch } from './watch'
@@ -686,7 +687,7 @@ const settled = (store: SqliteStore, id: number) => until(() => store.tickets().
   const { store, ws, dirty } = rig([])
   const reg = new Sessions(ws, store, () => 1_000_000)
   const answer = local(reg)
-  assert.deepEqual(((await answer('hello', {})) as any).extensions, ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox', 'friends', 'waiting'], 'v1: extensions by short name')
+  assert.deepEqual(((await answer('hello', {})) as any).extensions, ['board', 'claims', 'conflicts', 'spawn', 'doing', 'inbox', 'friends', 'waiting', 'recall'], 'v1: extensions by short name')
   const fetcher = async (url: string, init: RequestInit) => {
     if (url.includes('/yap/events'))
       return new Response((await events(reg, new URL(url).searchParams.get('cwd'))).pipeThrough(new TextEncoderStream()))
@@ -1492,6 +1493,46 @@ assert.equal(rooted('Read /Repo/src/a.ts', '/repo', false), 'Read /Repo/src/a.ts
   assert.match(old, /1 note over a week old is not shown: `yap notes`/)
   await reg.unnote('/repo', n.id)
   assert.deepEqual(await reg.notes('/repo'), [])
+}
+
+// Recall: a session in one repo finds what was written down in another, and in the agents' own memory files.
+{
+  const { store, ws } = rig([])
+  const reg = new Sessions(ws, store, () => 1_000_000)
+  const note = (repo: string, text: string) => store.addNote({ repo, ts: 1_000, author: 'session @a', text })
+  const relay = note('c:/x/kumi/.git', `${'Unrelated words first. '.repeat(40)}The relay deploys with wrangler, never from CI.`)
+  note('c:/x/game1/.git', 'Muzzle flash sits on the barrel bone')
+  const dir = mkdtempSync(join(tmpdir(), 'yap-recall-'))
+  const mem = join(dir, 'projects', 'C--x-game1', 'memory')
+  mkdirSync(mem, { recursive: true })
+  writeFileSync(join(mem, 'sound.md'), '---\nname: sound\ndescription: audio buses\n---\n\nGunshots go through the ducking bus')
+  writeFileSync(join(mem, 'MEMORY.md'), '- [sound](sound.md) gunshots')
+  reg.memories = () => claudeMemories(dir)
+  const call = local(reg)
+  const ask = async (text: string) => (await call('recall', { text })) as { kind: string; where: string; id?: number; text: string }[]
+  const [hit, ...rest] = await ask('how do we deploy the relay')
+  assert.deepEqual([hit!.kind, hit!.where, hit!.id, rest.length], ['note', 'kumi', relay.id, 0], 'the other repo\'s note, and the small words match nothing')
+  assert.match(hit!.text, /^….*never from CI\.$/, 'cut to the part that matches')
+  assert.ok(hit!.text.length <= 402)
+  assert.equal((await ask(`#${relay.id}`))[0]!.text, relay.text, 'by its id, whole')
+  assert.deepEqual((await ask('gunshot')).map(m => [m.kind, m.where, m.text]), [['memory', join(mem, 'sound.md'), 'Gunshots go through the ducking bus']], 'the file, once: not its index')
+  assert.deepEqual(await ask('kubernetes'), [])
+  note('c:/x/kumi/.git', 'Bench v3 is done: subagents beat peers')
+  assert.match((await ask('subagent vs peer benchmark'))[0]!.text, /^Bench v3/, 'give or take an ending')
+  note('c:/x/tune/.git', 'freetune ships by hand')
+  note('c:/x/tune/.git', 'free and open')
+  assert.deepEqual((await ask('freetune')).map(m => m.text), ['freetune ships by hand'], 'not any word it starts with')
+  await assert.rejects(ask('#999'), /no note #999/)
+  await assert.rejects(ask('  '), /what to look for/)
+  // Only for who works here: the web has no such verb.
+  await assert.rejects(async () => remote(reg, () => [], new Chats({ run: async () => ({ ok: true, text: '' }) }, ws, '/home/.yap', store, () => 5))('recall', { text: 'relay' }), /recall/)
+  // Alone in a repo with an empty board, a session still hears that the other repos can be searched, and only that.
+  const hello = (r: Sessions) => local(r)('join', { session: 'aaaa1111', cwd: '/repo' }) as Promise<{ context?: string }>
+  assert.match((await hello(reg)).context ?? '', /^[^\n]*`yap recall <words>`[^\n]*$/)
+  assert.ok(!(await hello(new Sessions(ws, rig([]).store, () => 1_000_000))).context, 'nothing written anywhere, nothing said')
+  reg.memories = () => claudeMemories(join(dir, 'nowhere'))
+  assert.equal((await ask('relay')).length, 1, 'no memory files is no error')
+  rmSync(dir, { recursive: true })
 }
 
 // The bus: a session gets the overview once, at join; a turn after that answers only what is new, each item once,

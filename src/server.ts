@@ -1,11 +1,12 @@
 import { Database } from 'bun:sqlite'
 import { randomBytes } from 'node:crypto'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { userInfo } from 'node:os'
+import { homedir, userInfo } from 'node:os'
 import { join } from 'node:path'
 import { Agents, ClaudeCli, CodexCli, remembered } from './agent'
 import { Crew } from './crew'
 import { build, dir, home, port, setSettings, settings, url, version } from './env'
+import { claudeMemories } from './memory'
 import { Rinai } from './rinai'
 import { PROTOCOL, Sessions } from './sessions'
 import { ALL, events, local } from './wire'
@@ -87,6 +88,7 @@ setInterval(watch, 60_000)
 const idle = new Idle()
 const panes = new AnyPanes([idle, new HerdrCore(), new Herdr()])
 const sessions = new Sessions(ws, store, Date.now, { wake: async (s, text, person) => (person || settings().wake) && panes.wake(s, text) }, new Agents({ claude: new ClaudeCli(), codex: new CodexCli() }), () => settings().spawns)
+sessions.memories = () => claudeMemories(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'))
 
 // The browsers `yap pair` let in, and the one line out to the relay they come through.
 /** Whole or not at all: it holds keys. */

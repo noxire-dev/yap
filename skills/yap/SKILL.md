@@ -34,6 +34,7 @@ Run every command from inside the repo. The daemon starts on demand.
 | Read what sessions left for the user | `yap inbox` |
 | Before a task that touches more than two files in one directory, claim it | `yap claim <path> <why>` · `yap claims` · `yap release <id>` · `yap release --mine` |
 | Leave a note for every session in this repo, now and later | `yap note <text>` · `yap notes [<id>]` · `yap note -d <id>` |
+| Find what was learnt, decided or fixed before, in any repo on this computer | `yap recall <words>` · `yap recall '#<id>'` for one note in full |
 | Settle a note that went stale (a decision now made) | `yap note --replaces <id> <text>` |
 
 A goal is planned into drafts first and nothing runs until `yap go`. `yap <command> --help` shows a command's

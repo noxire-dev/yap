@@ -85,6 +85,8 @@ export class SqliteStore implements Store {
 
   notes = (repo: string) => this.db.query('SELECT * FROM note WHERE repo = ? ORDER BY id DESC').all(repo) as Note[]
 
+  allNotes = () => this.db.query('SELECT * FROM note ORDER BY id DESC').all() as Note[]
+
   removeNote = (repo: string, id: number) => this.db.query('DELETE FROM note WHERE repo = ? AND id = ?').run(repo, id).changes > 0
 
   sessions = () => (this.db.query('SELECT data FROM session').all() as { data: string }[]).map(r => r.data)

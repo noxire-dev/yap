@@ -19,7 +19,8 @@ Status: version 1. Everything here runs today.
   `src/api/index.ts` gives `api-index`), made unique in the repo with `-2`, `-3`. Before that it goes by the
   first 8 characters of its id. Never from a prompt: prompts are the user's words, and peers would read them.
 - The **board** is a repo's notes: decisions, warnings, handoffs. Notes outlive sessions. `join` context carries the ten
-  newest from the last week, and says how many older ones it left out. A note over a day old is
+  newest from the last week, and says how many older ones it left out. In a repo with no peers and no notes it is one line:
+  that `recall` searches the other repos', if any has a note. A note over a day old is
   stale.
 - What **waits** is a message for somebody who is not there: left for whoever works in the repo next (`say` with
   `next`), or for a friend whose computer is off. A note is for everyone and stays; what waits is read by one
@@ -63,6 +64,7 @@ Seven more read the repo `cwd` sits in, for a harness or a tool, and change noth
 | `inbox` | `since`, optional, a `seq`. What sessions in the repo said to the user and how background sessions the user started ended, oldest first, after `since`: `[{ id, seq, kind: "say" \| "question" \| "blocker" \| "spawn", origin, from, sender, text, at, re?, ok?, stopped?, repo }]`. The newest 200 are kept, across restarts. |
 | `waiting` | what waits, oldest first, then what was read in the last week: `[{ id, repo, kind, from, text, at, to, read? }]`. `to` is `next`, or the friend whose computer it waits for; `read` is `{ by, at }` |
 | `notes` | its board, newest first: `[{ id, ts, author, text, repo }]` |
+| `recall` | `text`, and no `cwd`: what is written down about it anywhere on this computer, best first, eight at most: `[{ kind: "note" \| "memory", where, id?, author, at, text }]`. It searches every repo's notes (`where` is the repo's directory name) and Claude Code's memory files (`where` is the file), by words, not meaning; `text` is cut to the part that matches. `#<id>` as the text answers that one note, whole. Local only: neither the web nor a friend's yap has it |
 | `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, stopped?, result?, steps }]`. `stopped`: a person stopped it; `ok` is false then. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only, and what the user said to it, marked `you`. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line, you? }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
 | `away` | the sessions on friends' computers in this project: `[{ at, friend, id, name, doing, busy, files }]`; `say` reaches one by its `at` |
 | `claims` | its live claims, every worktree: `[{ id, session, name, top, path, why, expires }]`, `path` relative to `top` |
@@ -76,6 +78,7 @@ Every YAP daemon has the core: `join`, `turn`, `will-edit`, `edited`, `will-run`
 | Extension | What it adds |
 |---|---|
 | `board` | `note`, `unnote`, `notes` |
+| `recall` | `recall` |
 | `claims` | `claim`, `release`, `claims` |
 | `conflicts` | the merge check at `idle` and the `conflict` message kind |
 | `spawn` | `spawn`, `spawns` |
@@ -283,7 +286,7 @@ joins on its first request, named for the client (`clientInfo`, from `initialize
 session's tools instead, and joining and leaving are left to whoever set it. Its tools: `yap_check` (`edit`,
 `run`, `edited`: `will-edit`, `will-run` and `edited`, and the messages that came; a check after one with `run`
 sends `ran` for that command first), `yap_peers`, `yap_say`,
-`yap_claim` (`path` and `why`, or `release`: a claim's id, or `all`), `yap_doing`, `yap_board`, `yap_note` (`replaces`) and `yap_spawn` (`task`, `agent`, `skills`). The model calls them when it decides to, so nothing is enforced.
+`yap_claim` (`path` and `why`, or `release`: a claim's id, or `all`), `yap_doing`, `yap_board`, `yap_note` (`replaces`), `yap_recall` (`about`) and `yap_spawn` (`task`, `agent`, `skills`). The model calls them when it decides to, so nothing is enforced.
 `yap_waiting` lists what waits and takes one back. `yap_say` takes `to` `next`, `kind`, `re` and `repo`, and `yap_peers` lists claims and unanswered questions and blockers. It speaks MCP
 2026-07-28 (no handshake: `server/discover`, the version in each request's `_meta`, `-32022` for one it doesn't
 support) and the handshake versions before it, answering an `initialize` with the client's version when it

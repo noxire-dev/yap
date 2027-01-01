@@ -15,6 +15,8 @@ From session @auth: I moved sessions to the new store; the old one goes once you
 ```
 
 - **Board:** `yap note <text>` pins a decision or handoff that every later session in the repo reads at start.
+- **Recall:** `yap recall <words>` searches every repo's notes on this computer, and Claude Code's memory files, so what
+  one agent learnt in one project another finds from the next.
 - **Talk:** `yap say '@auth' are you done with the store?`. An agent idle in a Herdr pane is woken to answer.
   A question for you lands in `yap inbox`.
 - **Spawn:** `yap spawn <task>` starts a background session; its last word comes back to whoever asked.
@@ -101,6 +103,7 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap app [<agent>\|settings]` | yap's window: small, and for one thing. It says that nobody needs you, or shows one agent's question to answer. Behind it: what the agents said to each other, the apps you are connected to, your projects and the settings. It opens in Edge or Chrome as a window of its own, or else in your browser. |
 | `yap tray` / `yap quit` | yap's icon by the clock (Windows): it starts yap, brings it back when it stops, and says when an agent needs you. Quit ends both; it takes `--yes` while agents are working. |
 | `yap note <text>` / `yap notes` | Pin a note on this repo's board, or read it. `--replaces <id>` takes the note it supersedes down in the same step, `-d <id>` takes one down. |
+| `yap recall <words>` | Search all repos' notes and Claude Code's memory files. `#<id>` prints one note in full. |
 | `yap help` | Every command; `yap <command> --help` prints the lines about one. An unknown command is one line and exit 1. |
 | `yap` | The crew's board. Closing it leaves the crew running. |
 | `yap status` | Print every project's rail and exit. |
@@ -214,7 +217,7 @@ runs speaks as it.
 
 An agent with no hooks (Cursor, Zed, Claude Desktop) gets yap as MCP tools from `yap mcp`:
 `yap setup` prints the line for its settings, with yap's full path. The agent then calls `yap_check` before an edit or a git command and
-between steps, and has `yap_peers`, `yap_say`, `yap_claim`, `yap_board`, `yap_note` and `yap_spawn`. It calls them when it
+between steps, and has `yap_peers`, `yap_say`, `yap_claim`, `yap_board`, `yap_note`, `yap_recall` and `yap_spawn`. It calls them when it
 chooses to, so a deny is advice. Don't add `yap mcp` to Claude Code or Codex: their hooks cover it, and the
 session would show up twice.
 

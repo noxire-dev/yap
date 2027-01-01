@@ -1,3 +1,4 @@
+import { HINT, told } from './memory'
 import type { Answer, YapSession } from '../sdk/local'
 
 /**
@@ -46,6 +47,11 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: { text: s, replaces: { type: 'number' } }, required: ['text'] },
   },
   {
+    name: 'yap_recall',
+    description: "Search what was written down on this computer, in every repo: all boards' notes and the memory files Claude Code keeps. Use it before you work out how something was done, decided or fixed before. `about`: a few words, or #<id> for one note in full.",
+    inputSchema: { type: 'object', properties: { about: s }, required: ['about'] },
+  },
+  {
     name: 'yap_claim',
     description:
       'Before a task that touches several files in one directory, claim it (a file or directory, relative to the repo root), so other sessions are warned before they edit there. Says who holds it when another session already claimed an overlapping path. Lasts 20 minutes past your last edit under it. Pass release with the claim id when you are done, or "all" for every one of yours.',
@@ -71,6 +77,7 @@ const tools = (text: string) =>
     .replace(/`yap say '?@<friend>[^`]*`/g, 'yap_say to "<friend>/<session>"')
     .replace(/`yap say '?@[^`]*`/g, 'yap_say')
     .replace(/`yap note <text>`/g, 'yap_note')
+    .replace(/`yap recall (<words>|#<id>)`/g, 'yap_recall')
     .replace(/`yap say --question '?@user'? <text>`/g, 'yap_say to "user" with kind "question"')
     .replace(/`yap doing <text>`/g, 'yap_doing')
     .replace(/`yap claim <path> <why>`/g, 'yap_claim')
@@ -128,6 +135,10 @@ async function tool(me: YapSession, name: string, a: Record<string, any>): Promi
   if (name === 'yap_board') {
     const ns = await yap.notes(me.cwd)
     return ns.length ? ns.map(n => `#${n.id} ${n.author}: ${n.text}`).join('\n') : 'the board is empty'
+  }
+  if (name === 'yap_recall') {
+    const found = await yap.recall(String(a.about ?? ''))
+    return found.length ? `${told(found, Date.now())}\n\n${tools(HINT)}` : 'nothing written down about that'
   }
   if (name === 'yap_waiting') {
     if (a.take_back) return (await yap.withdraw(String(a.take_back)), 'taken back')

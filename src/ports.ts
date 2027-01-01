@@ -98,6 +98,8 @@ export interface Store {
   addNote(n: Omit<Note, 'id'>): Note
   /** Newest first. */
   notes(repo: string): Note[]
+  /** Every repo's, newest first. */
+  allNotes(): Note[]
   /** False when the repo has no such note. */
   removeNote(repo: string, id: number): boolean
   /** Live Claude Code sessions, each an opaque JSON blob by session id. */
