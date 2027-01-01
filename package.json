@@ -1,6 +1,6 @@
 {
   "name": "yap",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "Claude Code sessions on one machine that see each other, message each other and stay out of each other's way. Plus a crew that merges goals.",
   "license": "MIT",
   "repository": "github:noxire-dev/yap",

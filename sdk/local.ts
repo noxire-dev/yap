@@ -131,6 +131,17 @@ export interface Claim {
   expires: number
 }
 
+/** What the user said yes to on their screen: their go for every session in the repo, for exactly `text`, until `until`. */
+export interface Approval {
+  id: string
+  repo: string
+  text: string
+  /** Who asked them. */
+  by: string
+  at: number
+  until: number
+}
+
 export interface Note {
   id: number
   ts: number
@@ -289,6 +300,16 @@ export class YapLocal {
     return this.call<{}>('unnote', { cwd, id })
   }
 
+  /** What the user approved in the repo that still stands. */
+  approvals(cwd: string) {
+    return this.call<Approval[]>('approvals', { cwd })
+  }
+
+  /** Takes one back, by its id or the start of it. */
+  revoke(cwd: string, id: string) {
+    return this.call<{}>('revoke', { cwd, id })
+  }
+
   /** The live claims in the repo, every worktree. */
   claims(cwd: string) {
     return this.call<Claim[]>('claims', { cwd })
@@ -415,6 +436,11 @@ export class YapSession {
    */
   claim(path: string, why: string) {
     return this.yap.call<{ id: string } | { held: { session: string; name: string; path: string; why: string } }>('claim', { session: this.id, cwd: this.cwd, path, why })
+  }
+
+  /** Ask the user, on their screen, for a yes every session in the repo may act on. Waits for them; throws without a yes. */
+  approve(text: string) {
+    return this.yap.call<Approval>('approve', { session: this.id, cwd: this.cwd, text })
   }
 
   /** End a claim early, or `'all'` of this session's. */

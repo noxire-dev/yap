@@ -18,6 +18,8 @@ From session @auth: I moved sessions to the new store; the old one goes once you
 - **Talk:** `yap say '@auth' are you done with the store?`. An agent idle in a Herdr pane is woken to answer.
   A question for you lands in `yap inbox`.
 - **Spawn:** `yap spawn <task>` starts a background session; its last word comes back to whoever asked.
+- **Approve once:** `yap approve "push main once the checks pass"` puts a yes or no on your screen. After a yes, every
+  session in the repo knows it is your go, so you don't repeat it to each.
 - **Told once:** the overview (peers, claims, board) comes at start. After that a prompt carries only news: a
   message, a note, a peer joining or leaving, a new claim. Nothing new, nothing said.
 
@@ -91,6 +93,7 @@ own sign-in and plan, and yap never sees either. By hand, the plugin is
 | `yap setup` | Connect this machine's agents: the plugin in Claude Code, hooks in Codex, `yap mcp` in Cursor. |
 | `yap update` / `yap uninstall` | Get the newest yap, or take it off this computer. Your notes, chats and friends stay in `~/.yap` until you delete it. |
 | `yap mcp` | yap as an MCP server on stdio, for agents without hooks: Codex, Cursor, Zed. |
+| `yap approve <text>` / `yap approvals` / `yap revoke <id>` | Say yes once, in a box on your screen, and every session in this repo may do exactly that for 24 hours without asking you again. List what stands, or take one back. |
 | `yap handoffs [trusted\|ask]` | Whether an agent acts on another session's handoff of work you already started (`trusted`, confirmed on the desktop) or asks you first (`ask`, the default). |
 | `yap config [<key> [<value>]]` | yap's settings, in `~/.yap/config.json`: `spawns`, how many background sessions run at once (3; 0 allows none); `notify`, what the icon tells you (`all`, `asks` or `off`); `awake`, no sleep while an agent works (`true`); `wake`, an idle agent is woken to read another agent's message (`true`); what you write always wakes it. |
 | `yap pair [<relay> [<page>]]` / `yap unpair [<relay>\|<id>]` / `yap bridge` | Let one more browser reach this machine through a relay (Rinai's by default, and as many relays at once as you like), take that back for everything, one relay or one browser, or list them. |
@@ -214,7 +217,7 @@ runs speaks as it.
 
 An agent with no hooks (Cursor, Zed, Claude Desktop) gets yap as MCP tools from `yap mcp`:
 `yap setup` prints the line for its settings, with yap's full path. The agent then calls `yap_check` before an edit or a git command and
-between steps, and has `yap_peers`, `yap_say`, `yap_claim`, `yap_board`, `yap_note` and `yap_spawn`. It calls them when it
+between steps, and has `yap_peers`, `yap_say`, `yap_claim`, `yap_board`, `yap_note`, `yap_approve` and `yap_spawn`. It calls them when it
 chooses to, so a deny is advice. Don't add `yap mcp` to Claude Code or Codex: their hooks cover it, and the
 session would show up twice.
 

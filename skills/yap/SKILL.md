@@ -33,6 +33,7 @@ Run every command from inside the repo. The daemon starts on demand.
 | Ask the user something that waits for them (they read it in `yap inbox` and on the web) | `yap say --question '@user' <text>` |
 | Read what sessions left for the user | `yap inbox` |
 | Before a task that touches more than two files in one directory, claim it | `yap claim <path> <why>` · `yap claims` · `yap release <id>` · `yap release --mine` |
+| The user has to say yes to something another session will do | `yap approve <exactly what may be done>` asks them on their screen, once; every session here can then go by it for a day. `yap approvals` · `yap revoke <id>` |
 | Leave a note for every session in this repo, now and later | `yap note <text>` · `yap notes [<id>]` · `yap note -d <id>` |
 | Settle a note that went stale (a decision now made) | `yap note --replaces <id> <text>` |
 

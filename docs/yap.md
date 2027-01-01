@@ -50,11 +50,13 @@ Every call carries `session` (the id) and `cwd`, and may carry `ack` (see Answer
 | `claim` | `path`, `why` | Claims a file or directory inside the session's working tree, before working under it. Answers `{ id }`, or `{ held: { session, name, path, why } }` when a peer's live claim in any worktree of the repo overlaps it. Overlap is by path components: `src/auth` covers `src/auth/token.ts`, not `src/author`. First claim wins; nothing queues. Join context lists peers' live claims; turn context, a claim made since. |
 | `release` | `id`, or `all: true` | Ends one of the session's claims early, or every one of them. Answers `{ released }`, how many it ended. |
 | `spawn` | `text`, the task; `agent`, optional: `codex`; `skills`, optional: names, a list or one string separated by commas | Starts a background Claude Code session (or Codex: `codex exec` in its workspace sandbox) in `cwd` on it, under a new id, and answers `{ "id" }`. With `skills` (Claude Code only; with `codex` it is refused) the session is lean: it reads none of the user's settings files, plugins or skills, and loads yap and each name: an installed plugin (`ponytail`, or one of its skills, `ponytail:ponytail-review`, loads the whole plugin and its hooks) or a skill folder in `~/.claude/skills` (`frontend-craft`). The user's sign-in and model are carried in. A name that is neither makes the spawn fail with that said. It is a peer like any other: it joins, edits and hears messages. When it ends, its final message goes to the sender's inbox (the sender is woken if idle), or, with no session, to `yap spawns`, `from` `session @<id>`: the id `spawn` answered, never the name the session took on the way (that name follows it in the line, `Session @ed68c61d (@mux-3), which you started, finished: …`), so a sender that started several can tell which one ended. At most `spawns` (`yap config`, 3 by default) run at once; past that it is refused with a 429. |
+| `approve` | `text`, what may be done, 300 characters at most | Puts it on the user's screen and waits for them. With a yes it is kept as an approval (see Trust) and answered: `{ id, repo, text, by, at, until }`; live peers hear of it with their next answer. Without one it is refused and nothing is kept. One at a time: a second while one is on the screen is a 429. |
+| `revoke` | `id`, or its first characters | Takes an approval back; live sessions are told. Anybody may: it only makes agents ask again. |
 | `doing` | `text`, one line | Sets what the session says it is working on, in its own words; empty `text` clears it. Peers see it next to its name in join context (a session already running doesn't hear of the change), and `sessions`, local and remote, list it. Only a session sends it. |
 
 Messages queued for a session are delivered with its next answer, on any verb.
 
-Seven more read the repo `cwd` sits in, for a harness or a tool, and change nothing:
+Eight more read the repo `cwd` sits in, for a harness or a tool, and change nothing:
 
 | Verb | Answers |
 |---|---|
@@ -65,6 +67,7 @@ Seven more read the repo `cwd` sits in, for a harness or a tool, and change noth
 | `notes` | its board, newest first: `[{ id, ts, author, text, repo }]` |
 | `spawns` | background sessions started there, newest first: `[{ id, name, task, from, started, done?, ok?, stopped?, result?, steps }]`. `stopped`: a person stopped it; `ok` is false then. `steps` counts its log: one line a tool call it made (`Edit src/a.ts`), Claude Code only, and what the user said to it, marked `you`. `id` (a prefix, with or without its `@`) picks one and adds `log`, `[{ n, at, line, you? }]`, the lines after `since` (an `n`); the newest 200 are kept. Poll it to follow a spawn live |
 | `away` | the sessions on friends' computers in this project: `[{ at, friend, id, name, doing, busy, files }]`; `say` reaches one by its `at` |
+| `approvals` | what the user approved there that still stands: `[{ id, repo, text, by, at, until }]` |
 | `claims` | its live claims, every worktree: `[{ id, session, name, top, path, why, expires }]`, `path` relative to `top` |
 
 ## Core and extensions
@@ -82,6 +85,7 @@ Every YAP daemon has the core: `join`, `turn`, `will-edit`, `edited`, `will-run`
 | `doing` | `doing`, and `doing` on `sessions` |
 | `inbox` | `say` to `user`, `inbox` |
 | `waiting` | `say` with `next`, `waiting`, `withdraw`, and `waiting` in what `say` answers |
+| `approvals` | `approve`, `revoke`, `approvals` |
 | `friends` | `away`, `say` to a friend's session, and messages with origin `friend` |
 
 A daemon has an extension or it doesn't; nothing negotiates. The relay (Remote, below) is not an extension.
@@ -179,6 +183,13 @@ answer then carries the message and instructions in `context`. Rules:
   someone else's pull request, anything public, money and anything destructive still wait for the user. Turning
   it on is confirmed on the desktop (`POST /api/handoffs {mode}`), since every agent holds the token; turning it
   off isn't. The setting lives in the daemon's store, not in a file an agent could write.
+- **Approvals** (`yap approve <text>`): the user's yes, given once, that any session in the repo may act on, so nobody
+  carries a go between agents. A session can only ask. The user answers in a box on the desktop that shows the repo, who
+  asks and the whole text, and a yes is theirs for exactly that text, in that repo, for 24 hours. The daemon lists what
+  stands in its own words: in the overview, a spawned session's too, and beside messages from the user's other sessions.
+  A message that claims an approval has its lines set in and is not one. An approval answers no permission prompt, and a
+  friend's message or a task's comment can't lean on one. It is kept in the daemon's store. Like the rest here it stops
+  accidents, not a program set on it: an agent without a sandbox could write to that store.
 - What would skip a check (approving past the reviewer, changing a gate, forgetting a project) is confirmed on
   the desktop, which the token holder can't do. Without a yes the answer is an error with `code: "declined"`. Not part
   of YAP; it belongs to the crew.
@@ -283,7 +294,7 @@ joins on its first request, named for the client (`clientInfo`, from `initialize
 session's tools instead, and joining and leaving are left to whoever set it. Its tools: `yap_check` (`edit`,
 `run`, `edited`: `will-edit`, `will-run` and `edited`, and the messages that came; a check after one with `run`
 sends `ran` for that command first), `yap_peers`, `yap_say`,
-`yap_claim` (`path` and `why`, or `release`: a claim's id, or `all`), `yap_doing`, `yap_board`, `yap_note` (`replaces`) and `yap_spawn` (`task`, `agent`, `skills`). The model calls them when it decides to, so nothing is enforced.
+`yap_claim` (`path` and `why`, or `release`: a claim's id, or `all`), `yap_doing`, `yap_board`, `yap_note` (`replaces`), `yap_approve` (`text`, or `revoke`: an approval's id; neither lists them) and `yap_spawn` (`task`, `agent`, `skills`). The model calls them when it decides to, so nothing is enforced.
 `yap_waiting` lists what waits and takes one back. `yap_say` takes `to` `next`, `kind`, `re` and `repo`, and `yap_peers` lists claims and unanswered questions and blockers. It speaks MCP
 2026-07-28 (no handshake: `server/discover`, the version in each request's `_meta`, `-32022` for one it doesn't
 support) and the handshake versions before it, answering an `initialize` with the client's version when it
